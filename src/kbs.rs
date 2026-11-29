@@ -143,16 +143,37 @@ impl FetchRetryBudget {
     /// Resolve this budget into the retry deadline for ONE load call. The
     /// caller resolves once and passes the same deadline to every fetch of
     /// that load, so the worst case is +deadline per load, not per fetch.
+    ///
+    /// Non-finite knob values (NaN/inf parse from the environment and would
+    /// panic `Duration::from_secs_f64`) fall back to the default: an
+    /// invalid setting must degrade to a bounded window, never crash the
+    /// proxy before it binds its listener.
     pub fn resolve(self, config: &crate::config::Config) -> Option<tokio::time::Instant> {
         match self {
             Self::Bridged => Some(
                 tokio::time::Instant::now()
-                    + std::time::Duration::from_secs_f64(
-                        config.kbs_resource_fetch_deadline_seconds.max(0.0),
-                    ),
+                    + std::time::Duration::from_secs_f64(finite_secs_fallback(
+                        config.kbs_resource_fetch_deadline_seconds,
+                        DEFAULT_KBS_RESOURCE_FETCH_DEADLINE_SECONDS,
+                    )),
             ),
             Self::Single => None,
         }
+    }
+}
+
+/// The default fetch window: the issue's documented ~60 s trustee-roll span.
+const DEFAULT_KBS_RESOURCE_FETCH_DEADLINE_SECONDS: f64 = 60.0;
+/// The default inter-attempt sleep.
+const DEFAULT_KBS_RESOURCE_FETCH_RETRY_SLEEP_SECONDS: f64 = 2.0;
+
+/// A non-finite (NaN/±inf) seconds value is invalid input: fall back to the
+/// knob's default instead of panicking `Duration::from_secs_f64`.
+fn finite_secs_fallback(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        fallback
     }
 }
 
@@ -224,9 +245,10 @@ pub async fn fetch_kbs_resource(
                     && retry_deadline
                         .is_some_and(|deadline| tokio::time::Instant::now() < deadline);
                 if retry {
-                    tokio::time::sleep(Duration::from_secs_f64(
-                        state.config.kbs_resource_fetch_retry_sleep_seconds.max(0.0),
-                    ))
+                    tokio::time::sleep(Duration::from_secs_f64(finite_secs_fallback(
+                        state.config.kbs_resource_fetch_retry_sleep_seconds,
+                        DEFAULT_KBS_RESOURCE_FETCH_RETRY_SLEEP_SECONDS,
+                    )))
                     .await;
                     continue;
                 }
@@ -1122,6 +1144,31 @@ mod tests {
             )),
             receipt_signer: std::sync::Arc::new(crate::receipts::ReceiptSigner::ephemeral()),
             tls_leaf_spki_sha256: [0_u8; 32],
+        }
+    }
+
+    #[test]
+    fn fetch_retry_knobs_fall_back_when_non_finite() {
+        // `inf`/NaN parse from the environment; `from_secs_f64` would panic
+        // on them. An invalid setting must degrade to a bounded window,
+        // never crash the proxy (resolve runs before the listener binds).
+        let mut config = crate::config::Config::from_env_for_test();
+        for invalid in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            config.kbs_resource_fetch_deadline_seconds = invalid;
+            let deadline = FetchRetryBudget::Bridged
+                .resolve(&config)
+                .expect("Bridged must always resolve to a deadline");
+            let budget = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_secs_f64();
+            assert!(
+                budget.is_finite() && budget > 0.0 && budget <= 60.0,
+                "a non-finite deadline knob falls back to the bounded default (found {budget})"
+            );
+            assert!(
+                FetchRetryBudget::Single.resolve(&config).is_none(),
+                "Single never resolves a deadline"
+            );
         }
     }
 
