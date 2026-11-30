@@ -133,8 +133,8 @@ forwards the request to this listener over loopback. Only loopback peers are
 trusted to supply `X-Forwarded-For`; a non-loopback peer is rate-limited by its
 socket address and cannot spoof the header.
 
-The passthrough gateways in front of the pod do not forward the client address,
-so Caddy reports the gateway pod's address for every client. A source address
+The passthrough edge proxy in front of the pod does not forward the client
+address, so Caddy reports the proxy's cluster-internal address for every client. A source address
 that is not publicly routable (private, shared address space, loopback,
 link-local, unique local) is therefore not treated as one source: it counts
 only against the 600-per-minute total. The per-source window applies once a

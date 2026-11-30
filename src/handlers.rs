@@ -98,10 +98,10 @@ impl ProofRate {
 }
 
 /// Whether `source` can stand for one client. Public TLS reaches the pod
-/// through passthrough gateways that do not forward the client address, so
-/// Caddy reports the gateway pod's address for every client. An address that
-/// is not publicly routable is such an intermediary: it counts only against
-/// the global window, never as one source.
+/// through a passthrough edge proxy that does not forward the client address,
+/// so Caddy reports the proxy's cluster-internal address for every client. An
+/// address that is not publicly routable is such an intermediary: it counts
+/// only against the global window, never as one source.
 fn proof_source_identifies_client(source: IpAddr) -> bool {
     match source.to_canonical() {
         IpAddr::V4(ip) => {
