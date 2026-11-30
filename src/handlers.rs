@@ -391,9 +391,13 @@ fn proof_json_response(status: u16, error: &str) -> Response {
 fn proof_rate_limited_response(wait: Duration) -> Response {
     let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
     let mut response = proof_json_response(429, "rate_limited");
-    response
-        .headers_mut()
-        .insert(header::RETRY_AFTER, seconds.max(1).into());
+    let headers = response.headers_mut();
+    headers.insert(header::RETRY_AFTER, seconds.max(1).into());
+    // Cross-origin verifier pages can read the delay only if it is exposed.
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        header::HeaderValue::from_static("Retry-After"),
+    );
     response
 }
 
@@ -3806,6 +3810,10 @@ mod tests {
         let response = proof_rate_limited_response(wait);
         assert_eq!(response.status().as_u16(), 429);
         assert_eq!(response.headers()[header::RETRY_AFTER], "40");
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS],
+            "Retry-After"
+        );
         // Waiting exactly the advertised time is enough to be admitted.
         assert!(rate
             .allow(source, start + Duration::from_millis(60_500))
