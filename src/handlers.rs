@@ -915,14 +915,22 @@ fn validate_bootstrap_signature(
         .map_err(|_| OwnershipError::Envelope("bootstrap_signature_mismatch".to_string()))
 }
 
-async fn load_owner_seed_material(state: &AppState) -> Result<OwnerSeedMaterial, OwnershipError> {
+async fn load_owner_seed_material(
+    state: &AppState,
+    fetch_budget: kbs::FetchRetryBudget,
+) -> Result<OwnerSeedMaterial, OwnershipError> {
     match state.config.owner_ciphertext_backend.as_str() {
         "filesystem" => escrow::load_owner_seed_material_from_files(state).await,
         "kubernetes-secret" => escrow::load_owner_seed_material(state).await,
         "kbs-resource" => {
+            // One deadline per load call, shared by the encrypted and the
+            // sealed fetch: the worst case is +deadline per load, not per
+            // fetch (the issue's ~60 s roll window, once).
+            let retry_deadline = fetch_budget.resolve(&state.config);
             let encrypted = match kbs::fetch_kbs_resource(
                 state,
                 state.config.owner_seed_encrypted_kbs_path.trim(),
+                retry_deadline,
             )
             .await
             {
@@ -944,6 +952,7 @@ async fn load_owner_seed_material(state: &AppState) -> Result<OwnerSeedMaterial,
             let sealed = match kbs::fetch_kbs_resource(
                 state,
                 state.config.owner_seed_sealed_kbs_path.trim(),
+                retry_deadline,
             )
             .await
             {
@@ -973,6 +982,7 @@ async fn load_owner_seed_material(state: &AppState) -> Result<OwnerSeedMaterial,
 async fn refresh_ownership_state(
     state: &AppState,
     force_refresh: bool,
+    fetch_budget: kbs::FetchRetryBudget,
 ) -> Result<OwnershipObservation, OwnershipError> {
     if !(state.ownership.is_password_mode() || state.ownership.is_auto_unlock_mode()) {
         return Ok(OwnershipObservation {
@@ -986,7 +996,7 @@ async fn refresh_ownership_state(
         kbs::evict_kbs_cache_entry(state, state.config.owner_seed_sealed_kbs_path.trim()).await;
     }
 
-    let material = load_owner_seed_material(state).await?;
+    let material = load_owner_seed_material(state, fetch_budget).await?;
     // Auto-unlock is hard-disabled: a legacy sealed copy never engages an
     // unlock. Any owner material (password envelope or legacy seal) holds
     // the instance locked — a pod whose only seed material is an obsolete
@@ -1012,7 +1022,12 @@ async fn maybe_refresh_unclaimed_state(state: &AppState) -> Option<Response> {
     if !state.ownership.is_unclaimed() {
         return None;
     }
-    if let Err(err) = refresh_ownership_state(state, true).await {
+    // Status-poll budget: one attempt, no retry. A poll is cheap and the
+    // next poll re-checks; transport failures are never failure-cached
+    // (kbs.rs), so the next poll re-attempts immediately instead of being
+    // served a stale 502. The bridged window belongs to the paths that
+    // actually latch (startup, unlock/recovery, claim/write).
+    if let Err(err) = refresh_ownership_state(state, true, kbs::FetchRetryBudget::Single).await {
         // A refresh that cannot finish must not answer with a state claim,
         // but a transient dependency error (a Trustee roll) must not latch a
         // healthy unclaimed pod terminal either: report the failure for this
@@ -1029,14 +1044,15 @@ async fn maybe_refresh_unclaimed_state(state: &AppState) -> Option<Response> {
 
 async fn load_owner_seed_material_with_revalidation(
     state: &AppState,
+    fetch_budget: kbs::FetchRetryBudget,
 ) -> Result<OwnerSeedMaterial, OwnershipError> {
-    let material = load_owner_seed_material(state).await?;
+    let material = load_owner_seed_material(state, fetch_budget).await?;
     if material.encrypted.is_some() || state.config.owner_ciphertext_backend != "kbs-resource" {
         return Ok(material);
     }
 
-    refresh_ownership_state(state, true).await?;
-    load_owner_seed_material(state).await
+    refresh_ownership_state(state, true, fetch_budget).await?;
+    load_owner_seed_material(state, fetch_budget).await
 }
 
 async fn apply_kbs_owner_seed_update(
@@ -1098,7 +1114,9 @@ async fn update_owner_seed_material(
         }
         "kubernetes-secret" => escrow::update_owner_seed_material(state, encrypted, sealed).await,
         "kbs-resource" => {
-            let previous = load_owner_seed_material(state).await?;
+            // Claim/write path: the bridged budget (the seed being replaced
+            // is load-bearing for this operation's atomicity decisions).
+            let previous = load_owner_seed_material(state, kbs::FetchRetryBudget::Bridged).await?;
             let encrypted_changed = apply_kbs_owner_seed_update(
                 state,
                 &state.config.owner_seed_encrypted_kbs_path,
@@ -1945,7 +1963,11 @@ pub async fn attestation(
 pub async fn cdh_resource(State(state): State<AppState>, Path(path): Path<String>) -> Response {
     let cache_key = path.trim_start_matches('/');
 
-    match kbs::fetch_kbs_resource(&state, cache_key).await {
+    // CDH passthrough: single attempt, no retry. This path serves generic
+    // CDH resource reads; it must not inherit the bridged owner-seed
+    // window, and transport failures are never failure-cached (kbs.rs), so
+    // the next passthrough re-attempts upstream.
+    match kbs::fetch_kbs_resource(&state, cache_key, None).await {
         Ok((body, content_type, status)) => bytes_response(status, body, &content_type),
         Err((_status, error_json)) => json_response(502, &error_json),
     }
@@ -1985,7 +2007,7 @@ pub async fn initialize_ownership_state(state: &AppState) {
         .min(startup_deadline);
         let refreshed = match tokio::time::timeout_at(
             refresh_deadline,
-            refresh_ownership_state(state, force_refresh),
+            refresh_ownership_state(state, force_refresh, kbs::FetchRetryBudget::Bridged),
         )
         .await
         {
@@ -2117,9 +2139,11 @@ pub async fn unlock(
                 // One retry after a session-flavored failure: the first
                 // refresh can repair the KBS session mid-flight (the probe
                 // re-attests) and only the second read succeeds.
-                let mut refreshed = refresh_ownership_state(&state, true).await;
+                let mut refreshed =
+                    refresh_ownership_state(&state, true, kbs::FetchRetryBudget::Bridged).await;
                 if refreshed.is_err() {
-                    refreshed = refresh_ownership_state(&state, true).await;
+                    refreshed =
+                        refresh_ownership_state(&state, true, kbs::FetchRetryBudget::Bridged).await;
                 }
                 match refreshed {
                     Ok(observation) => match state
@@ -2277,32 +2301,38 @@ async fn unlock_password_mode(state: &AppState, password: &mut Zeroizing<Vec<u8>
         }
     };
 
-    let owner_seed_resource = match load_owner_seed_material_with_revalidation(state).await {
-        Ok(material) => match material.encrypted {
-            Some(resource) => resource,
-            None if material.sealed.is_some() => {
-                // Fail closed: an owner seed still exists as a legacy sealed
-                // copy. It must never become claimable or be replaced by a
-                // fresh seed; mnemonic recovery is the way back.
-                state.ownership.set_locked();
+    let owner_seed_resource =
+        match load_owner_seed_material_with_revalidation(state, kbs::FetchRetryBudget::Bridged)
+            .await
+        {
+            Ok(material) => match material.encrypted {
+                Some(resource) => resource,
+                None if material.sealed.is_some() => {
+                    // Fail closed: an owner seed still exists as a legacy sealed
+                    // copy. It must never become claimable or be replaced by a
+                    // fresh seed; mnemonic recovery is the way back.
+                    state.ownership.set_locked();
+                    return json_response(
+                        409,
+                        &json!({"error": "owner_seed_recovery_required", "state": "locked"}),
+                    );
+                }
+                None => {
+                    state.ownership.set_unclaimed();
+                    return json_response(
+                        409,
+                        &json!({"error": "unclaimed", "state": "unclaimed"}),
+                    );
+                }
+            },
+            Err(err) => {
+                state.ownership.set_ownership_error(&err);
                 return json_response(
-                    409,
-                    &json!({"error": "owner_seed_recovery_required", "state": "locked"}),
+                    500,
+                    &json!({"error": "unlock_failed", "detail": err.to_string(), "state": "error"}),
                 );
             }
-            None => {
-                state.ownership.set_unclaimed();
-                return json_response(409, &json!({"error": "unclaimed", "state": "unclaimed"}));
-            }
-        },
-        Err(err) => {
-            state.ownership.set_ownership_error(&err);
-            return json_response(
-                500,
-                &json!({"error": "unlock_failed", "detail": err.to_string(), "state": "error"}),
-            );
-        }
-    };
+        };
 
     let owner_seed = match state
         .ownership
@@ -3020,16 +3050,21 @@ pub async fn change_password(
         return response;
     }
 
-    let material = match load_owner_seed_material_with_revalidation(&state).await {
-        Ok(material) if material.encrypted.is_some() => material,
-        Ok(_) => return json_response(409, &json!({"error": "unclaimed", "state": "unclaimed"})),
-        Err(err) => {
-            return json_response(
-                500,
-                &json!({"error": "change_password_failed", "detail": err.to_string()}),
-            )
-        }
-    };
+    let material =
+        match load_owner_seed_material_with_revalidation(&state, kbs::FetchRetryBudget::Bridged)
+            .await
+        {
+            Ok(material) if material.encrypted.is_some() => material,
+            Ok(_) => {
+                return json_response(409, &json!({"error": "unclaimed", "state": "unclaimed"}))
+            }
+            Err(err) => {
+                return json_response(
+                    500,
+                    &json!({"error": "change_password_failed", "detail": err.to_string()}),
+                )
+            }
+        };
 
     let old_wrap_key = match state
         .ownership
@@ -3134,15 +3169,18 @@ pub async fn recover(
             )
         }
     };
-    let had_envelope = match load_owner_seed_material_with_revalidation(&state).await {
-        Ok(material) => material.encrypted.is_some(),
-        Err(err) => {
-            return json_response(
-                500,
-                &json!({"error": "recover_failed", "detail": err.to_string()}),
-            )
-        }
-    };
+    let had_envelope =
+        match load_owner_seed_material_with_revalidation(&state, kbs::FetchRetryBudget::Bridged)
+            .await
+        {
+            Ok(material) => material.encrypted.is_some(),
+            Err(err) => {
+                return json_response(
+                    500,
+                    &json!({"error": "recover_failed", "detail": err.to_string()}),
+                )
+            }
+        };
     // Validate and build the replacement envelope before asking init to unlock.
     // Configuration or KDF failures must not have workload side effects.
     let mut new_password = take_secret_bytes(&mut payload.new_password);
@@ -3285,16 +3323,21 @@ pub async fn disable_auto_unlock(
     if let Some(response) = begin_rate_limited_secret_operation(&state) {
         return response;
     }
-    let material = match load_owner_seed_material_with_revalidation(&state).await {
-        Ok(material) if material.encrypted.is_some() => material,
-        Ok(_) => return json_response(409, &json!({"error": "unclaimed", "state": "unclaimed"})),
-        Err(err) => {
-            return json_response(
-                500,
-                &json!({"error": "disable_auto_unlock_failed", "detail": err.to_string()}),
-            )
-        }
-    };
+    let material =
+        match load_owner_seed_material_with_revalidation(&state, kbs::FetchRetryBudget::Bridged)
+            .await
+        {
+            Ok(material) if material.encrypted.is_some() => material,
+            Ok(_) => {
+                return json_response(409, &json!({"error": "unclaimed", "state": "unclaimed"}))
+            }
+            Err(err) => {
+                return json_response(
+                    500,
+                    &json!({"error": "disable_auto_unlock_failed", "detail": err.to_string()}),
+                )
+            }
+        };
     let wrap_key = match state
         .ownership
         .derive_password_wrap_key(&mut password, &state.config.instance_id)
@@ -4000,6 +4043,274 @@ mod tests {
                 .and_then(Value::as_str),
             Some("unclaimed")
         );
+    }
+
+    /// How the stub answers the sealed-seed path.
+    enum SealedStub {
+        /// Sustained transport outage on the sealed path.
+        Drop,
+        /// The sealed seed is absent upstream.
+        Serve404,
+    }
+
+    /// A raw-TCP KBS stub for the seed paths the axum test API server
+    /// cannot shape: transport drops on the encrypted path that settle,
+    /// plus a sealed path that either keeps dropping or reports 404. The
+    /// per-path accept counters pin attempt counts without timing
+    /// assumptions. The encrypted path serves after `encrypted_drops`
+    /// dropped connections.
+    async fn spawn_seed_blip_kbs_stub(
+        encrypted_drops: usize,
+        sealed: SealedStub,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::Ordering;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind seed-blip stub");
+        let addr = listener.local_addr().expect("seed-blip stub addr");
+        let encrypted_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sealed_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let enc_counter = encrypted_hits.clone();
+        let sealed_counter = sealed_hits.clone();
+        let server = tokio::spawn(async move {
+            let mut encrypted_served = 0_usize;
+            loop {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut head = [0_u8; 2048];
+                let mut read = 0_usize;
+                // Read the request head so the path is known (bounded).
+                loop {
+                    use tokio::io::AsyncReadExt;
+                    let n = sock.read(&mut head).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    read += n;
+                    if head[..read].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&head[..read]).to_string();
+                if request.contains("seed-encrypted") {
+                    encrypted_served += 1;
+                    enc_counter.fetch_add(1, Ordering::SeqCst);
+                    if encrypted_served > encrypted_drops {
+                        use tokio::io::AsyncWriteExt;
+                        let body = b"encrypted-seed-material";
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(response.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                    }
+                    drop(sock); // else: reset mid-request
+                } else {
+                    sealed_counter.fetch_add(1, Ordering::SeqCst);
+                    if matches!(sealed, SealedStub::Serve404) {
+                        use tokio::io::AsyncWriteExt;
+                        let body = b"not found";
+                        let response = format!(
+                            "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(response.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                    }
+                    drop(sock); // else: reset mid-request
+                }
+            }
+        });
+        (
+            format!("http://{addr}"),
+            encrypted_hits,
+            sealed_hits,
+            server,
+        )
+    }
+
+    #[tokio::test]
+    async fn load_owner_seed_material_bridges_blip_within_one_shared_deadline() {
+        use std::sync::atomic::Ordering;
+
+        // The encrypted seed is served after a 30-connection blip (~0.30 s
+        // at the 0.01 s test sleep); the sealed path stays down. ONE
+        // deadline covers the whole load: the sealed fetch retries only in
+        // the window's remainder (~0.2 s => ~20 attempts) — a per-fetch
+        // deadline would give it a fresh ~0.5 s window (~50 attempts).
+        let (base_url, enc_hits, sealed_hits, server) =
+            spawn_seed_blip_kbs_stub(30, SealedStub::Drop).await;
+        let signal_dir = test_signal_dir("load-shared-deadline");
+        let state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            base_url,
+            Some("default/instance-test-01-owner/seed-encrypted".to_string()),
+        );
+
+        let started = tokio::time::Instant::now();
+        let error = load_owner_seed_material(&state, kbs::FetchRetryBudget::Bridged)
+            .await
+            .expect_err("a sealed path that stays down must surface, not succeed");
+        let elapsed = started.elapsed();
+
+        // The latched class is pinned (D4-i): the operator-facing string
+        // keeps naming the transport class.
+        assert_eq!(
+            error.to_string(),
+            "owner_seed_unavailable: kbs_resource_unreachable"
+        );
+        assert_eq!(
+            enc_hits.load(Ordering::SeqCst),
+            31,
+            "30 blip drops bridged, then the encrypted seed was served"
+        );
+        let sealed_attempts = sealed_hits.load(Ordering::SeqCst);
+        assert!(
+            sealed_attempts >= 2,
+            "the sealed fetch did retry in the window's remainder"
+        );
+        assert!(
+            sealed_attempts < 30,
+            "the deadline is shared across the load's fetches: the sealed path got the remainder of ONE window (found {sealed_attempts}; a per-fetch deadline would be ~50)"
+        );
+        assert!(
+            elapsed.as_secs_f64() < 0.7,
+            "one window total, not one per fetch (found {elapsed:?})"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn initialize_ownership_state_bridges_transient_kbs_blip_without_latching() {
+        use std::sync::atomic::Ordering;
+
+        // The boot flavor of issue #18: the encrypted seed serves after a
+        // short blip, the sealed seed is absent (404). Startup bridges the
+        // blip within the budget and ends LOCKED — no
+        // ownership_error latch.
+        let (base_url, enc_hits, _sealed_hits, server) =
+            spawn_seed_blip_kbs_stub(2, SealedStub::Serve404).await;
+        let signal_dir = test_signal_dir("startup-bridges-blip");
+        let state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            base_url,
+            Some("default/instance-test-01-owner/seed-encrypted".to_string()),
+        );
+
+        initialize_ownership_state(&state).await;
+
+        assert_eq!(
+            state
+                .ownership
+                .state_json()
+                .get("state")
+                .and_then(Value::as_str),
+            Some("locked"),
+            "startup bridged the blip and locked, instead of latching ownership_error"
+        );
+        assert_eq!(
+            enc_hits.load(Ordering::SeqCst),
+            3,
+            "two dropped connections bridged, then served"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cdh_resource_passthrough_single_attempt_not_cached() {
+        use std::sync::atomic::Ordering;
+
+        // The CDH passthrough must NOT inherit the bridged window: one
+        // attempt per call, and transport failures are never
+        // failure-cached, so the next passthrough re-attempts upstream.
+        let (base_url, enc_hits, _sealed, server) =
+            spawn_seed_blip_kbs_stub(usize::MAX, SealedStub::Drop).await;
+        let signal_dir = test_signal_dir("cdh-passthrough-single");
+        let state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            base_url,
+            Some("default/instance-test-01-owner/seed-encrypted".to_string()),
+        );
+
+        let path = "default/instance-test-01-owner/seed-encrypted".to_string();
+        let response = cdh_resource(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(path.clone()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = read_json(response).await;
+        assert_eq!(body["error"], "kbs_resource_unreachable");
+        assert_eq!(
+            enc_hits.load(Ordering::SeqCst),
+            1,
+            "a passthrough call makes exactly one attempt"
+        );
+
+        let response = cdh_resource(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(path),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            enc_hits.load(Ordering::SeqCst),
+            2,
+            "the second passthrough re-attempted upstream: no failure-cache entry"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn status_poll_refresh_single_attempt_not_cached() {
+        use std::sync::atomic::Ordering;
+
+        // The unclaimed status-poll path must NOT inherit the bridged
+        // window: one attempt per poll, reported (not latched) for that
+        // request; the next poll re-attempts because transport failures
+        // are never failure-cached.
+        let (base_url, enc_hits, _sealed, server) =
+            spawn_seed_blip_kbs_stub(usize::MAX, SealedStub::Drop).await;
+        let signal_dir = test_signal_dir("status-poll-single");
+        let state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            base_url,
+            Some("default/instance-test-01-owner/seed-encrypted".to_string()),
+        );
+        state.ownership.set_unclaimed();
+
+        let response = maybe_refresh_unclaimed_state(&state).await;
+        assert_eq!(
+            enc_hits.load(Ordering::SeqCst),
+            1,
+            "a status poll makes exactly one fetch attempt"
+        );
+        let response = response.expect("a down KBS must fail the poll, not answer a state claim");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = read_json(response).await;
+        assert_eq!(body["error"], "owner_seed_refresh_unavailable");
+
+        let _ = maybe_refresh_unclaimed_state(&state).await;
+        assert_eq!(
+            enc_hits.load(Ordering::SeqCst),
+            2,
+            "the next poll re-attempted upstream: no failure-cache entry"
+        );
+
+        server.abort();
     }
 
     /// Password-mode state whose CDH passthrough stays reachable while the
@@ -6981,7 +7292,7 @@ mod tests {
             .begin_recovery_verification()
             .expect("reserve unclaimed recovery");
 
-        refresh_ownership_state(&state, true)
+        refresh_ownership_state(&state, true, kbs::FetchRetryBudget::Bridged)
             .await
             .expect("refresh missing KBS envelope");
 
