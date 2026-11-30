@@ -45,13 +45,16 @@ pub struct AttestationQuery {
     pub domain: Option<String>,
 }
 
-const PROOF_PER_SOURCE_PER_MINUTE: usize = 6;
-const PROOF_GLOBAL_PER_MINUTE: usize = 30;
+// One quote runs at a time, so the quote slot is what shapes load. The windows
+// are a ceiling of 10 bundles per second per deployment, near what one serial
+// quote path sustains, so a client that verifies every request is not refused
+// while the slot still has capacity.
+const PROOF_PER_SOURCE_PER_MINUTE: usize = 120;
+const PROOF_GLOBAL_PER_MINUTE: usize = 600;
 const PROOF_CRL_MAX_BYTES: u64 = 120_000;
 const PROOF_RATE_WINDOW: Duration = Duration::from_secs(60);
-/// How long an admitted request waits for the quote slot. The global window
-/// admits at most `PROOF_GLOBAL_PER_MINUTE` requests per minute, which bounds
-/// the number of waiters.
+/// How long an admitted request waits for the quote slot. A waiter holds no
+/// proof material, and the global window bounds how many can wait.
 const PROOF_QUOTE_WAIT: Duration = Duration::from_secs(5);
 static PROOF_QUOTE_SLOT: LazyLock<tokio::sync::Semaphore> =
     LazyLock::new(|| tokio::sync::Semaphore::new(1));
@@ -482,6 +485,13 @@ pub async fn proof_bundle(
     if let Err(wait) = admitted {
         return proof_rate_limited_response(wait);
     }
+    // Taken before the proof material is read, so queued requests stay small.
+    // No Retry-After on quote_busy: the slot frees when the in-flight quote
+    // finishes, which is not known in advance, and this request has already
+    // waited.
+    let Some(quote_slot) = proof_quote_slot(&PROOF_QUOTE_SLOT, PROOF_QUOTE_WAIT).await else {
+        return proof_json_response(429, "quote_busy");
+    };
 
     let material_path = std::env::var("PROOF_MATERIAL_PATH")
         .unwrap_or_else(|_| "/etc/enclava-verification/verification-material.ce".into());
@@ -533,11 +543,6 @@ pub async fn proof_bundle(
         Sha256::digest(spki).into()
     };
 
-    // No Retry-After here: the slot frees when the in-flight quote finishes,
-    // which is not known in advance, and this request has already waited.
-    let Some(quote_slot) = proof_quote_slot(&PROOF_QUOTE_SLOT, PROOF_QUOTE_WAIT).await else {
-        return proof_json_response(429, "quote_busy");
-    };
     let receipt_public_key = state.receipt_signer.verifying_key().to_bytes();
     let report_data = build_report_data(
         origin.strip_prefix("https://").expect("HTTPS origin"),
@@ -3774,7 +3779,10 @@ mod tests {
         let now = Instant::now();
         for source in 0..PROOF_GLOBAL_PER_MINUTE {
             assert!(rate
-                .allow(IpAddr::from([192, 0, 2, source as u8]), now)
+                .allow(
+                    IpAddr::from([198, 18, (source >> 8) as u8, source as u8]),
+                    now
+                )
                 .is_ok());
         }
         assert!(rate.allow(IpAddr::from([198, 51, 100, 1]), now).is_err());
@@ -3785,10 +3793,9 @@ mod tests {
         let mut rate = ProofRate::default();
         let source = "192.0.2.1".parse().unwrap();
         let start = Instant::now();
-        for second in 0..PROOF_PER_SOURCE_PER_MINUTE as u64 {
-            assert!(rate
-                .allow(source, start + Duration::from_secs(second))
-                .is_ok());
+        assert!(rate.allow(source, start).is_ok());
+        for _ in 1..PROOF_PER_SOURCE_PER_MINUTE {
+            assert!(rate.allow(source, start + Duration::from_secs(5)).is_ok());
         }
         // The oldest request is 20.5s old, so the window frees in 39.5s.
         let wait = rate
