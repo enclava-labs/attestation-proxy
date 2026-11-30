@@ -48,6 +48,11 @@ pub struct AttestationQuery {
 const PROOF_PER_SOURCE_PER_MINUTE: usize = 6;
 const PROOF_GLOBAL_PER_MINUTE: usize = 30;
 const PROOF_CRL_MAX_BYTES: u64 = 120_000;
+const PROOF_RATE_WINDOW: Duration = Duration::from_secs(60);
+/// How long an admitted request waits for the quote slot. The global window
+/// admits at most `PROOF_GLOBAL_PER_MINUTE` requests per minute, which bounds
+/// the number of waiters.
+const PROOF_QUOTE_WAIT: Duration = Duration::from_secs(5);
 static PROOF_QUOTE_SLOT: LazyLock<tokio::sync::Semaphore> =
     LazyLock::new(|| tokio::sync::Semaphore::new(1));
 static PROOF_RATE: LazyLock<Mutex<ProofRate>> = LazyLock::new(|| Mutex::new(ProofRate::default()));
@@ -59,25 +64,65 @@ struct ProofRate {
 }
 
 impl ProofRate {
-    fn allow(&mut self, source: IpAddr, now: Instant) -> bool {
+    /// Admits the request, or returns how long until the window that refused
+    /// it has room again.
+    fn allow(&mut self, source: IpAddr, now: Instant) -> Result<(), Duration> {
         self.global
-            .retain(|seen| now.saturating_duration_since(*seen) < Duration::from_secs(60));
+            .retain(|seen| now.saturating_duration_since(*seen) < PROOF_RATE_WINDOW);
         self.sources.retain(|_, seen| {
-            seen.retain(|instant| {
-                now.saturating_duration_since(*instant) < Duration::from_secs(60)
-            });
+            seen.retain(|instant| now.saturating_duration_since(*instant) < PROOF_RATE_WINDOW);
             !seen.is_empty()
         });
-        let source_window = self.sources.entry(source).or_default();
-        if self.global.len() >= PROOF_GLOBAL_PER_MINUTE
-            || source_window.len() >= PROOF_PER_SOURCE_PER_MINUTE
-        {
-            return false;
+        // Entries are pushed in time order, so the front one expires first.
+        let full_for = |seen: &VecDeque<Instant>, limit: usize| {
+            (seen.len() >= limit)
+                .then(|| PROOF_RATE_WINDOW.saturating_sub(now.saturating_duration_since(seen[0])))
+        };
+        let global_wait = full_for(&self.global, PROOF_GLOBAL_PER_MINUTE);
+        let source_wait = self
+            .sources
+            .get(&source)
+            .and_then(|seen| full_for(seen, PROOF_PER_SOURCE_PER_MINUTE));
+        if let Some(wait) = global_wait.max(source_wait) {
+            return Err(wait);
         }
         self.global.push_back(now);
-        source_window.push_back(now);
-        true
+        if proof_source_identifies_client(source) {
+            self.sources.entry(source).or_default().push_back(now);
+        }
+        Ok(())
     }
+}
+
+/// Whether `source` can stand for one client. Public TLS reaches the pod
+/// through passthrough gateways that do not forward the client address, so
+/// Caddy reports the gateway pod's address for every client. An address that
+/// is not publicly routable is such an intermediary: it counts only against
+/// the global window, never as one source.
+fn proof_source_identifies_client(source: IpAddr) -> bool {
+    match source.to_canonical() {
+        IpAddr::V4(ip) => {
+            let shared_address_space = ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64;
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || shared_address_space)
+        }
+        IpAddr::V6(ip) => {
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local())
+        }
+    }
+}
+
+async fn proof_quote_slot(
+    slot: &tokio::sync::Semaphore,
+    wait: Duration,
+) -> Option<tokio::sync::SemaphorePermit<'_>> {
+    tokio::time::timeout(wait, slot.acquire()).await.ok()?.ok()
 }
 
 #[derive(serde::Deserialize)]
@@ -328,15 +373,25 @@ fn bytes_response(status: u16, body: Vec<u8>, content_type: &str) -> Response {
 
 fn proof_json_response(status: u16, error: &str) -> Response {
     let body = serde_json::to_vec(&json!({"error": error})).unwrap_or_default();
-    let mut builder = HttpResponse::builder()
+    HttpResponse::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CACHE_CONTROL, "no-store")
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
-    if status == 429 {
-        builder = builder.header(header::RETRY_AFTER, "60");
-    }
-    builder.body(Body::from(body)).unwrap().into_response()
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .body(Body::from(body))
+        .unwrap()
+        .into_response()
+}
+
+/// `429 rate_limited` with the whole seconds until the refusing window has
+/// room again, rounded up so a client that waits exactly that long is admitted.
+fn proof_rate_limited_response(wait: Duration) -> Response {
+    let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    let mut response = proof_json_response(429, "rate_limited");
+    response
+        .headers_mut()
+        .insert(header::RETRY_AFTER, seconds.max(1).into());
+    response
 }
 
 fn proof_source(headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
@@ -420,11 +475,12 @@ pub async fn proof_bundle(
         Err(error) => return proof_json_response(400, error),
     };
     let source = proof_source(&headers, peer);
-    if !PROOF_RATE
-        .lock()
-        .is_ok_and(|mut rate| rate.allow(source, Instant::now()))
-    {
-        return proof_json_response(429, "rate_limited");
+    let admitted = match PROOF_RATE.lock() {
+        Ok(mut rate) => rate.allow(source, Instant::now()),
+        Err(_) => Err(PROOF_RATE_WINDOW),
+    };
+    if let Err(wait) = admitted {
+        return proof_rate_limited_response(wait);
     }
 
     let material_path = std::env::var("PROOF_MATERIAL_PATH")
@@ -477,9 +533,10 @@ pub async fn proof_bundle(
         Sha256::digest(spki).into()
     };
 
-    let quote_slot = match PROOF_QUOTE_SLOT.try_acquire() {
-        Ok(slot) => slot,
-        Err(_) => return proof_json_response(429, "quote_busy"),
+    // No Retry-After here: the slot frees when the in-flight quote finishes,
+    // which is not known in advance, and this request has already waited.
+    let Some(quote_slot) = proof_quote_slot(&PROOF_QUOTE_SLOT, PROOF_QUOTE_WAIT).await else {
+        return proof_json_response(429, "quote_busy");
     };
     let receipt_public_key = state.receipt_signer.verifying_key().to_bytes();
     let report_data = build_report_data(
@@ -3705,10 +3762,10 @@ mod tests {
         let source = "192.0.2.1".parse().unwrap();
         let now = Instant::now();
         for _ in 0..PROOF_PER_SOURCE_PER_MINUTE {
-            assert!(rate.allow(source, now));
+            assert!(rate.allow(source, now).is_ok());
         }
-        assert!(!rate.allow(source, now));
-        assert!(rate.allow(source, now + Duration::from_secs(61)));
+        assert!(rate.allow(source, now).is_err());
+        assert!(rate.allow(source, now + Duration::from_secs(61)).is_ok());
     }
 
     #[test]
@@ -3716,9 +3773,63 @@ mod tests {
         let mut rate = ProofRate::default();
         let now = Instant::now();
         for source in 0..PROOF_GLOBAL_PER_MINUTE {
-            assert!(rate.allow(IpAddr::from([192, 0, 2, source as u8]), now));
+            assert!(rate
+                .allow(IpAddr::from([192, 0, 2, source as u8]), now)
+                .is_ok());
         }
-        assert!(!rate.allow(IpAddr::from([198, 51, 100, 1]), now));
+        assert!(rate.allow(IpAddr::from([198, 51, 100, 1]), now).is_err());
+    }
+
+    #[test]
+    fn proof_rate_limit_reports_when_the_refusing_window_frees() {
+        let mut rate = ProofRate::default();
+        let source = "192.0.2.1".parse().unwrap();
+        let start = Instant::now();
+        for second in 0..PROOF_PER_SOURCE_PER_MINUTE as u64 {
+            assert!(rate
+                .allow(source, start + Duration::from_secs(second))
+                .is_ok());
+        }
+        // The oldest request is 20.5s old, so the window frees in 39.5s.
+        let wait = rate
+            .allow(source, start + Duration::from_millis(20_500))
+            .unwrap_err();
+        assert_eq!(wait, Duration::from_millis(39_500));
+
+        let response = proof_rate_limited_response(wait);
+        assert_eq!(response.status().as_u16(), 429);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "40");
+        // Waiting exactly the advertised time is enough to be admitted.
+        assert!(rate
+            .allow(source, start + Duration::from_millis(60_500))
+            .is_ok());
+    }
+
+    #[test]
+    fn proof_gateway_address_is_limited_only_by_the_global_window() {
+        for gateway in ["10.0.0.1", "100.64.0.7", "::ffff:10.0.0.1", "fd00::1"] {
+            let gateway: IpAddr = gateway.parse().unwrap();
+            let mut rate = ProofRate::default();
+            let now = Instant::now();
+            for _ in 0..PROOF_GLOBAL_PER_MINUTE {
+                assert!(rate.allow(gateway, now).is_ok(), "{gateway}");
+            }
+            assert_eq!(rate.allow(gateway, now), Err(PROOF_RATE_WINDOW));
+        }
+    }
+
+    #[tokio::test]
+    async fn proof_quote_slot_waits_for_the_in_flight_quote() {
+        let slot = tokio::sync::Semaphore::new(1);
+        let in_flight = slot.acquire().await.unwrap();
+        assert!(proof_quote_slot(&slot, Duration::from_millis(10))
+            .await
+            .is_none());
+        let (queued, ()) = tokio::join!(proof_quote_slot(&slot, Duration::from_secs(5)), async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(in_flight);
+        });
+        assert!(queued.is_some());
     }
 
     #[test]
