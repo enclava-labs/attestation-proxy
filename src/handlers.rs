@@ -7953,6 +7953,204 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mnemonic_export_missing_envelope_fails_closed_and_mints_nothing() {
+        // Follow-up (oracle on PR #20): the owner_seed_envelope_missing
+        // branch must fail CLOSED -- the 409 alone is not the whole
+        // contract. Nothing may be minted to replace the lost source (the
+        // escrow store stays exactly as the test left it), and no mnemonic
+        // material may appear anywhere in the refusal body.
+        let signal_dir = test_signal_dir("mnemonic-export-envelope-gone");
+        mark_password_slots_unlocked(&signal_dir.path);
+
+        let signing_key = SigningKey::from_bytes(&[21u8; 32]);
+        let bootstrap_hash = bootstrap_owner_pubkey_hash(&signing_key);
+        let api_server = spawn_test_api_server(
+            owner_escrow_secret_json(None, None),
+            test_identity_claims(&bootstrap_hash),
+            HashMap::new(),
+        )
+        .await;
+        let token_file = test_temp_file("mnemonic-envelope-gone-token", "test-token");
+        let state = build_state_with_secret_backend(
+            &signal_dir.path,
+            "password",
+            api_server.base_url(),
+            &token_file.path,
+        );
+        initialize_ownership_state(&state).await;
+
+        let claim = claim_owner(&state, &signing_key, "claim-password").await;
+        let claimed_mnemonic = claim
+            .get("owner_seed_mnemonic")
+            .and_then(Value::as_str)
+            .expect("claim delivers the one-time mnemonic")
+            .to_string();
+        let claimed_pubkey = claim
+            .get("owner_public_key")
+            .and_then(Value::as_str)
+            .expect("claim owner public key")
+            .to_string();
+        let sealed_before = load_owner_seed_material(&state, kbs::FetchRetryBudget::Bridged)
+            .await
+            .expect("read material after claim")
+            .sealed;
+
+        // The encrypted envelope is gone after the claim (seed material
+        // lost); the sealed half stays exactly as stored.
+        update_owner_seed_material(&state, EscrowValueUpdate::Remove, EscrowValueUpdate::Keep)
+            .await
+            .expect("remove the encrypted envelope");
+
+        let response = export_mnemonic_with_password(&state, &signing_key, "claim-password").await;
+        assert_eq!(response.status().as_u16(), 409);
+        let body = read_json(response).await;
+        assert_eq!(
+            body.get("error").and_then(Value::as_str),
+            Some("owner_seed_envelope_missing")
+        );
+        assert!(
+            !body.to_string().contains(&claimed_mnemonic),
+            "no mnemonic material may appear in the refusal: {body}"
+        );
+        assert!(
+            body.get("owner_public_key").is_none() && body.get("status").is_none(),
+            "the refusal carries only the error and the ownership state: {body}"
+        );
+
+        // Nothing was minted: the escrow store is unchanged (still no
+        // encrypted envelope, the sealed half untouched) and ownership is
+        // still claimed -- a re-export can never silently re-key storage.
+        let material = load_owner_seed_material(&state, kbs::FetchRetryBudget::Bridged)
+            .await
+            .expect("read material after the refusal");
+        assert!(
+            material.encrypted.is_none(),
+            "no new envelope may be minted by the refusal: {:?}",
+            material.encrypted.as_ref().map(|value| value.len())
+        );
+        assert_eq!(
+            material.sealed, sealed_before,
+            "the sealed half must be untouched"
+        );
+        assert!(!state.ownership.is_unclaimed(), "ownership stays claimed");
+        let _ = claimed_pubkey;
+    }
+
+    #[tokio::test]
+    async fn mnemonic_route_serves_a_locked_machine_through_the_router() {
+        // Follow-up (oracle on PR #20): the routed tests only exercised the
+        // challenge route. The mnemonic route is in ALLOWED_PATHS precisely
+        // so the ownership gate serves it while the machine is LOCKED --
+        // re-exporting while locked is the primary use case -- and the
+        // full-router request must reach the handler, never the gate's
+        // 423 `locked` answer a gated path would get in that state.
+        let signal_dir = test_signal_dir("mnemonic-export-locked-router");
+        mark_password_slots_unlocked(&signal_dir.path);
+        let signing_key = SigningKey::from_bytes(&[22u8; 32]);
+        let bootstrap_hash = bootstrap_owner_pubkey_hash(&signing_key);
+        let api_server = spawn_test_api_server(
+            owner_escrow_secret_json(None, None),
+            test_identity_claims(&bootstrap_hash),
+            HashMap::new(),
+        )
+        .await;
+        let token_file = test_temp_file("mnemonic-locked-router-token", "test-token");
+        let state = build_state_with_secret_backend(
+            &signal_dir.path,
+            "password",
+            api_server.base_url(),
+            &token_file.path,
+        );
+        initialize_ownership_state(&state).await;
+
+        // The gate is live in this state (a gated path WOULD get 423), but
+        // the mnemonic route is allowed while locked.
+        assert!(
+            state
+                .ownership
+                .should_gate("/.well-known/confidential/config/MY_KEY"),
+            "the machine must be in the gated (locked) regime for this test to mean anything"
+        );
+        assert!(
+            !state
+                .ownership
+                .should_gate("/.well-known/confidential/bootstrap/mnemonic"),
+            "the mnemonic route is in ALLOWED_PATHS: the gate must serve it while locked"
+        );
+
+        // The bootstrap order the route exists for: ownership was claimed
+        // earlier, and the machine re-boots into Locked (the runtime slot
+        // artifacts are gone while the escrowed envelope persists). Model
+        // the reboot latch exactly: claim, then re-latch Locked.
+        let claim = claim_owner(&state, &signing_key, "claim-password").await;
+        let claimed_mnemonic = claim
+            .get("owner_seed_mnemonic")
+            .and_then(Value::as_str)
+            .expect("claim delivers the one-time mnemonic")
+            .to_string();
+        state.ownership.set_locked();
+        assert!(
+            state.ownership.is_locked(),
+            "the machine must be latched LOCKED for the routed request"
+        );
+        assert!(
+            !state.ownership.is_unclaimed(),
+            "ownership stays claimed through the reboot latch"
+        );
+
+        // The full-router request: the same route shape the service wires,
+        // driven through axum's router (not the handler directly).
+        let challenge_b64 = export_challenge(&state).await;
+        let challenge_bytes = BASE64_URL_SAFE_NO_PAD
+            .decode(challenge_b64.as_bytes())
+            .expect("decode challenge");
+        let signature = signing_key.sign(&challenge_bytes);
+        let request_body = serde_json::json!({
+            "challenge": challenge_b64,
+            "bootstrap_pubkey": BASE64_URL_SAFE_NO_PAD
+                .encode(signing_key.verifying_key().as_bytes()),
+            "signature": BASE64_URL_SAFE_NO_PAD.encode(signature.to_bytes()),
+            "password": "claim-password",
+        });
+        let router = Router::new()
+            .route(
+                "/.well-known/confidential/bootstrap/mnemonic",
+                axum::routing::post(bootstrap_mnemonic_export),
+            )
+            .with_state(state.clone());
+        use tower::ServiceExt;
+
+        let response = router
+            .oneshot(
+                axum::http::Request::post("/.well-known/confidential/bootstrap/mnemonic")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(request_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .expect("routed mnemonic export request");
+        let status = response.status().as_u16();
+        assert_ne!(
+            status, 423,
+            "the ownership gate must not answer for the allowed mnemonic route while locked"
+        );
+        assert_eq!(
+            status, 200,
+            "re-export while locked is the primary use case"
+        );
+        let body = read_json(response).await;
+        assert_eq!(
+            body.get("status").and_then(Value::as_str),
+            Some("MNEMONIC_EXPORTED")
+        );
+        assert_eq!(
+            body.get("owner_seed_mnemonic").and_then(Value::as_str),
+            Some(claimed_mnemonic.as_str()),
+            "the locked-machine re-export returns the claim's exact mnemonic"
+        );
+    }
+
+    #[tokio::test]
     async fn recover_refreshes_stale_unclaimed_state_and_rewraps_seed() {
         let signal_dir = test_signal_dir("recover");
         mark_password_slots_unlocked(&signal_dir.path);
