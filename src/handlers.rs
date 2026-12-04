@@ -2957,10 +2957,32 @@ fn unlock_poll_timeout_seconds() -> u64 {
 
 pub async fn bootstrap_challenge(
     State(state): State<AppState>,
-    body: Option<Json<BootstrapChallengeRequest>>,
+    body: axum::body::Bytes,
 ) -> Response {
+    // D1 (cap#404): a body-less challenge POST must mint a claim challenge
+    // whatever the Content-Type header. Under axum 0.8.9 `Option<Json<T>>`
+    // answers 400 for an empty body sent with `Content-Type: application/json`
+    // and 415 for a non-JSON content type, so the raw body is read here: an
+    // empty body is the legacy claim shape (purpose None), a non-empty body
+    // is parsed for `purpose`, and a body that is not valid JSON for the
+    // request shape or carries an unknown purpose answers 400.
+    let purpose_value = if body.is_empty() {
+        None
+    } else {
+        match serde_json::from_slice::<BootstrapChallengeRequest>(&body) {
+            Ok(request) => Some(request.purpose),
+            Err(_) => {
+                return json_response(
+                    400,
+                    &json!({"error": "bootstrap_challenge_purpose_invalid"}),
+                );
+            }
+        }
+    };
     let Some(purpose) = BootstrapChallengePurpose::parse(
-        body.as_ref().and_then(|Json(body)| body.purpose.as_deref()),
+        purpose_value
+            .as_ref()
+            .and_then(|purpose| purpose.as_deref()),
     ) else {
         return json_response(
             400,
@@ -3188,7 +3210,11 @@ pub async fn bootstrap_mnemonic_export(
     if let Some(response) = begin_rate_limited_secret_operation(&state) {
         return response;
     }
-    if payload.password.trim().is_empty() {
+    // D6 (cap#404): accept exactly what unlock and change_password accept -
+    // `is_empty()`, no trim. A whitespace-only password can be the real one
+    // (change_password can set it, unlock accepts it); trimming here would
+    // refuse the owner's correct password and close the recovery path.
+    if payload.password.is_empty() {
         return json_response(400, &json!({"error": "password_required"}));
     }
 
@@ -3230,15 +3256,18 @@ pub async fn bootstrap_mnemonic_export(
     if state.ownership.is_unclaimed() {
         return json_response(409, &json!({"error": "unclaimed", "state": "unclaimed"}));
     }
-    let material = match load_owner_seed_material_with_revalidation(&state).await {
-        Ok(material) => material,
-        Err(err) => {
-            return json_response(
-                500,
-                &json!({"error": "mnemonic_export_failed", "detail": err.to_string()}),
-            );
-        }
-    };
+    let material =
+        match load_owner_seed_material_with_revalidation(&state, kbs::FetchRetryBudget::Bridged)
+            .await
+        {
+            Ok(material) => material,
+            Err(err) => {
+                return json_response(
+                    500,
+                    &json!({"error": "mnemonic_export_failed", "detail": err.to_string()}),
+                );
+            }
+        };
     let Some(encrypted) = material.encrypted.as_ref() else {
         // Ownership exists but no password envelope to re-derive from (a
         // legacy sealed-only app, or seed material lost): there is no source
@@ -4857,7 +4886,8 @@ mod tests {
         for _ in 0..2 {
             let response = status(State(state.clone())).await;
             assert_eq!(response.status().as_u16(), 503);
-            let response = bootstrap_challenge(State(state.clone()), None).await;
+            let response =
+                bootstrap_challenge(State(state.clone()), axum::body::Bytes::new()).await;
             assert_eq!(response.status().as_u16(), 503);
             let body = read_json(response).await;
             assert!(
@@ -4877,7 +4907,7 @@ mod tests {
         // The legitimate result returns: polls and challenges flow again.
         let response = status(State(state.clone())).await;
         assert_eq!(response.status().as_u16(), 200);
-        let response = bootstrap_challenge(State(state.clone()), None).await;
+        let response = bootstrap_challenge(State(state.clone()), axum::body::Bytes::new()).await;
         assert_eq!(response.status().as_u16(), 200);
         let body = read_json(response).await;
         assert!(body.get("challenge").is_some(), "challenge must be served");
@@ -7234,8 +7264,12 @@ mod tests {
         );
         initialize_ownership_state(&state).await;
 
-        let challenge1 = read_json(bootstrap_challenge(State(state.clone()), None).await).await;
-        let challenge2 = read_json(bootstrap_challenge(State(state.clone()), None).await).await;
+        let challenge1 =
+            read_json(bootstrap_challenge(State(state.clone()), axum::body::Bytes::new()).await)
+                .await;
+        let challenge2 =
+            read_json(bootstrap_challenge(State(state.clone()), axum::body::Bytes::new()).await)
+                .await;
         let challenge1_b64 = challenge1
             .get("challenge")
             .and_then(Value::as_str)
@@ -7520,7 +7554,8 @@ mod tests {
         // A claim-purpose challenge minted while unclaimed must never become a
         // re-export after the claim (cross-protocol nonce reuse).
         let claim_challenge =
-            read_json(bootstrap_challenge(State(state.clone()), None).await).await;
+            read_json(bootstrap_challenge(State(state.clone()), axum::body::Bytes::new()).await)
+                .await;
         let claim_challenge_b64 = claim_challenge
             .get("challenge")
             .and_then(Value::as_str)
@@ -7566,6 +7601,230 @@ mod tests {
             read_json(response).await,
             json!({"error": "bootstrap_challenge_invalid"})
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // D1 (cap#404): a body-less challenge POST must mint a claim challenge
+    // whatever the Content-Type header. Under axum 0.8.9 `Option<Json<T>>`
+    // answers 400 for an empty body sent with `Content-Type: application/json`
+    // and 415 for a non-JSON content type; the handler reads the raw body, so
+    // these tests drive the ROUTED endpoint (the extractor layer is the
+    // thing being pinned), not the handler directly.
+    // -----------------------------------------------------------------------
+
+    async fn unclaimed_challenge_router_state(
+        label: &str,
+    ) -> (AppState, TestSignalDir, TestTempFile, TestApiServer) {
+        let signal_dir = test_signal_dir(label);
+        mark_password_slots_unlocked(&signal_dir.path);
+        let signing_key = SigningKey::from_bytes(&[18u8; 32]);
+        let bootstrap_hash = bootstrap_owner_pubkey_hash(&signing_key);
+        let api_server = spawn_test_api_server(
+            owner_escrow_secret_json(None, None),
+            test_identity_claims(&bootstrap_hash),
+            HashMap::new(),
+        )
+        .await;
+        let token_file = test_temp_file(&format!("{label}-token"), "test-token");
+        let state = build_state_with_secret_backend(
+            &signal_dir.path,
+            "password",
+            api_server.base_url(),
+            &token_file.path,
+        );
+        initialize_ownership_state(&state).await;
+        (state, signal_dir, token_file, api_server)
+    }
+
+    async fn routed_challenge(
+        state: &AppState,
+        content_type: Option<&'static str>,
+        body: &'static [u8],
+    ) -> (u16, Value) {
+        use tower::ServiceExt;
+
+        use axum::http::Request;
+
+        let router = Router::new()
+            .route(
+                "/.well-known/confidential/bootstrap/challenge",
+                axum::routing::post(bootstrap_challenge),
+            )
+            .with_state(state.clone());
+        let mut request = Request::post("/.well-known/confidential/bootstrap/challenge");
+        if let Some(content_type) = content_type {
+            request = request.header(header::CONTENT_TYPE, content_type);
+        }
+        let response = router
+            .oneshot(request.body(Body::from(body)).unwrap())
+            .await
+            .expect("routed challenge request");
+        let status = response.status().as_u16();
+        (status, read_json(response).await)
+    }
+
+    #[tokio::test]
+    async fn bootstrap_challenge_mints_a_claim_challenge_for_a_bodyless_post_with_a_content_type() {
+        // A1(i): the shape the cap CLI's lost-response recovery relies on.
+        let (state, _signal_dir, _token_file, _api_server) =
+            unclaimed_challenge_router_state("challenge-bodyless-json").await;
+        let (status, body) = routed_challenge(&state, Some("application/json"), b"").await;
+        assert_eq!(
+            status, 200,
+            "an empty body with a JSON content type must mint a claim challenge: {body}"
+        );
+        assert_eq!(body.get("purpose").and_then(Value::as_str), Some("claim"));
+        assert!(body.get("challenge").and_then(Value::as_str).is_some());
+    }
+
+    #[tokio::test]
+    async fn bootstrap_challenge_mints_a_claim_challenge_for_a_bodyless_post_without_a_content_type(
+    ) {
+        // A1(ii): the CLI's bodyless challenge POST carries no Content-Type.
+        let (state, _signal_dir, _token_file, _api_server) =
+            unclaimed_challenge_router_state("challenge-bodyless-raw").await;
+        let (status, body) = routed_challenge(&state, None, b"").await;
+        assert_eq!(
+            status, 200,
+            "an empty body without a content type must mint a claim challenge: {body}"
+        );
+        assert_eq!(body.get("purpose").and_then(Value::as_str), Some("claim"));
+        assert!(body.get("challenge").and_then(Value::as_str).is_some());
+    }
+
+    #[tokio::test]
+    async fn bootstrap_challenge_treats_an_empty_json_object_as_the_legacy_claim_shape() {
+        // A1(iii): `{}` parses with no purpose -> claim.
+        let (state, _signal_dir, _token_file, _api_server) =
+            unclaimed_challenge_router_state("challenge-empty-object").await;
+        let (status, body) = routed_challenge(&state, Some("application/json"), b"{}").await;
+        assert_eq!(
+            status, 200,
+            "an empty JSON object must mint a claim challenge: {body}"
+        );
+        assert_eq!(body.get("purpose").and_then(Value::as_str), Some("claim"));
+    }
+
+    #[tokio::test]
+    async fn bootstrap_challenge_mints_an_export_challenge_for_a_purpose_tagged_body_once_claimed()
+    {
+        // A1(iv): on a claimed workload, `{"purpose":"export-mnemonic"}` mints
+        // the re-export challenge (the claim purpose refuses a claimed
+        // workload - that stays as is).
+        let signal_dir = test_signal_dir("challenge-export-purpose");
+        mark_password_slots_unlocked(&signal_dir.path);
+        let signing_key = SigningKey::from_bytes(&[19u8; 32]);
+        let bootstrap_hash = bootstrap_owner_pubkey_hash(&signing_key);
+        let api_server = spawn_test_api_server(
+            owner_escrow_secret_json(None, None),
+            test_identity_claims(&bootstrap_hash),
+            HashMap::new(),
+        )
+        .await;
+        let token_file = test_temp_file("challenge-export-purpose-token", "test-token");
+        let state = build_state_with_secret_backend(
+            &signal_dir.path,
+            "password",
+            api_server.base_url(),
+            &token_file.path,
+        );
+        initialize_ownership_state(&state).await;
+        let claim = claim_owner(&state, &signing_key, "claim-password").await;
+        assert!(
+            claim.get("owner_seed_mnemonic").is_some(),
+            "fixture claim: {claim}"
+        );
+
+        let (status, body) = routed_challenge(
+            &state,
+            Some("application/json"),
+            br#"{"purpose":"export-mnemonic"}"#,
+        )
+        .await;
+        assert_eq!(
+            status, 200,
+            "a claimed workload must serve the export purpose: {body}"
+        );
+        assert_eq!(
+            body.get("purpose").and_then(Value::as_str),
+            Some("export-mnemonic")
+        );
+        assert!(body.get("challenge").and_then(Value::as_str).is_some());
+    }
+
+    #[tokio::test]
+    async fn bootstrap_challenge_rejects_an_unknown_purpose_with_the_existing_error() {
+        // A1(v).
+        let (state, _signal_dir, _token_file, _api_server) =
+            unclaimed_challenge_router_state("challenge-bogus-purpose").await;
+        let (status, body) =
+            routed_challenge(&state, Some("application/json"), br#"{"purpose":"bogus"}"#).await;
+        assert_eq!(status, 400);
+        assert_eq!(
+            body,
+            json!({"error": "bootstrap_challenge_purpose_invalid"})
+        );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_challenge_rejects_non_json_bytes_with_the_existing_error() {
+        // A1(vi): a non-empty body that is not valid JSON for the request
+        // shape answers 400 (never axum's opaque 415/400 extractor answer).
+        let (state, _signal_dir, _token_file, _api_server) =
+            unclaimed_challenge_router_state("challenge-non-json").await;
+        let (status, body) =
+            routed_challenge(&state, Some("application/json"), b"not-json-at-all{").await;
+        assert_eq!(status, 400);
+        assert_eq!(
+            body,
+            json!({"error": "bootstrap_challenge_purpose_invalid"})
+        );
+    }
+
+    #[tokio::test]
+    async fn mnemonic_reexport_accepts_a_whitespace_password_that_unlock_would_accept() {
+        // A2/D6: change_password can SET a whitespace-only password and
+        // unlock accepts it, so the export must not trim it away with a
+        // 400 password_required: a whitespace password reaches the decrypt
+        // and answers 401 wrong_password like any wrong password (the
+        // shared secret-operation budget is charged the same way).
+        let signal_dir = test_signal_dir("mnemonic-export-whitespace-password");
+        mark_password_slots_unlocked(&signal_dir.path);
+
+        let signing_key = SigningKey::from_bytes(&[20u8; 32]);
+        let bootstrap_hash = bootstrap_owner_pubkey_hash(&signing_key);
+        let api_server = spawn_test_api_server(
+            owner_escrow_secret_json(None, None),
+            test_identity_claims(&bootstrap_hash),
+            HashMap::new(),
+        )
+        .await;
+        let token_file = test_temp_file("mnemonic-export-whitespace-token", "test-token");
+        let state = build_state_with_secret_backend(
+            &signal_dir.path,
+            "password",
+            api_server.base_url(),
+            &token_file.path,
+        );
+        initialize_ownership_state(&state).await;
+        let claim = claim_owner(&state, &signing_key, "claim-password").await;
+        assert!(
+            claim.get("owner_seed_mnemonic").is_some(),
+            "fixture claim: {claim}"
+        );
+
+        let response = export_mnemonic_with_password(&state, &signing_key, " ").await;
+        let status = response.status().as_u16();
+        let body = read_json(response).await;
+        assert_ne!(
+            status, 400,
+            "a whitespace-only password must not be refused as password_required: {body}"
+        );
+        assert_eq!(
+            status, 401,
+            "it must reach the decrypt and fail as a wrong password: {body}"
+        );
+        assert_eq!(body, json!({"error": "wrong_password"}));
     }
 
     #[tokio::test]
@@ -9526,7 +9785,7 @@ mod tests {
     }
 
     async fn claim_owner(state: &AppState, signing_key: &SigningKey, password: &str) -> Value {
-        let challenge = bootstrap_challenge(State(state.clone()), None).await;
+        let challenge = bootstrap_challenge(State(state.clone()), axum::body::Bytes::new()).await;
         let challenge_body = read_json(challenge).await;
         assert!(
             challenge_body.get("error").is_none(),
@@ -9582,9 +9841,7 @@ mod tests {
     async fn export_challenge_request_body(state: &AppState) -> Value {
         let challenge = bootstrap_challenge(
             State(state.clone()),
-            Some(Json(BootstrapChallengeRequest {
-                purpose: Some("export-mnemonic".to_string()),
-            })),
+            axum::body::Bytes::from(r#"{"purpose":"export-mnemonic"}"#),
         )
         .await;
         read_json(challenge).await
