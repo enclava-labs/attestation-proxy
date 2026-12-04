@@ -29,7 +29,8 @@ ed25519-dalek = "3.0.0"
 bip39 = { version = "2.2.2", default-features = false, features = ["std"] }
 libc = "0.2.189"
 rcgen = "0.14.10"
-rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs"] }
+# prefer-post-quantum puts the X25519MLKEM768 hybrid first in the default key-exchange order; classical-only peers pay one HelloRetryRequest round trip.
+rustls = { version = "0.23.46", default-features = false, features = ["std", "aws_lc_rs", "prefer-post-quantum"] }
 uuid = { version = "1.26.0", features = ["v4", "serde"] }
 x509-cert = "0.3.0"
 
