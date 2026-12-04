@@ -44,7 +44,15 @@ sourced from the enclava-init error file:
 
 `error` is one of the exact recognized codes `acme_rate_limited`,
 `acme_certificate_issuance_failed`, or `enclava_init_failed`; `terminal` is
-always `true` (a terminal bootstrap failure); `retry_after` is `null` or a
+always `true` (a terminal bootstrap failure); `failed_step` is emitted ONLY
+for the generic `enclava_init_failed` code and only when the error file
+carried an exact step literal from the fixed init vocabulary
+(`tls_decode_failed`, `tls_validate_failed`, `tls_write_failed`,
+`tls_handoff_failed`, `bind_sentinel_failed`, `bind_source_failed`,
+`bind_target_create_failed`, `bind_mount_failed`) — an instrumented failing
+step for operators, absent otherwise (a broker failure never carries one).
+The key is omitted, not `null`, when no step is present; `retry_after` is
+`null` or a
 validated canonical RFC3339 UTC deadline (`YYYY-MM-DDTHH:MM:SSZ`, seconds
 `00`-`59` — leap seconds and offsets are not canonical broker output and are
 rejected — exactly as emitted by the broker chain). The proxy independently
@@ -116,15 +124,29 @@ TLS certificate from `PROOF_TLS_CERT_PATH` (default
 raised beyond the proof bundle's public endorsement limit. Failed endorsement
 fetches emit an `amd_endorsements_unavailable` JSON event for log-based alerts.
 
-The v1 abuse-control defaults are 6 requests per source per minute, 30 total
-requests per minute, one quote in flight, no pending quote queue, and a
-20-second end-to-end generation timeout. Excess requests receive `429` and
-`Retry-After: 60` before attestation generation begins.
+The v1 abuse-control defaults are 120 requests per source per minute, 600 total
+requests per minute, one quote in flight, and a 20-second end-to-end generation
+timeout. A request over either window receives `429 {"error":"rate_limited"}`
+before attestation generation begins, with `Retry-After` set to the seconds
+until that window has room again. An admitted request waits up to 5 seconds for
+the quote slot; if the slot is still held it receives
+`429 {"error":"quote_busy"}` without `Retry-After` and may retry at once.
+
+Each bundle carries a fresh quote for the caller's nonce and quotes are
+generated one at a time, so sustained throughput is one bundle per quote
+latency whatever the windows allow.
 
 The deployment topology terminates public TLS in Caddy in the same pod and
 forwards the request to this listener over loopback. Only loopback peers are
 trusted to supply `X-Forwarded-For`; a non-loopback peer is rate-limited by its
 socket address and cannot spoof the header.
+
+The passthrough edge proxy in front of the pod does not forward the client
+address, so Caddy reports the proxy's cluster-internal address for every client. A source address
+that is not publicly routable (private, shared address space, loopback,
+link-local, unique local) is therefore not treated as one source: it counts
+only against the 600-per-minute total. The per-source window applies once a
+publicly routable client address reaches the proxy.
 
 ## Receipt signing
 

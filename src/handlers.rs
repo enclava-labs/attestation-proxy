@@ -46,9 +46,17 @@ pub struct AttestationQuery {
     pub domain: Option<String>,
 }
 
-const PROOF_PER_SOURCE_PER_MINUTE: usize = 6;
-const PROOF_GLOBAL_PER_MINUTE: usize = 30;
+// One quote runs at a time, so the quote slot is what shapes load. The windows
+// are a ceiling of 10 bundles per second per deployment, near what one serial
+// quote path sustains, so a client that verifies every request is not refused
+// while the slot still has capacity.
+const PROOF_PER_SOURCE_PER_MINUTE: usize = 120;
+const PROOF_GLOBAL_PER_MINUTE: usize = 600;
 const PROOF_CRL_MAX_BYTES: u64 = 120_000;
+const PROOF_RATE_WINDOW: Duration = Duration::from_secs(60);
+/// How long an admitted request waits for the quote slot. A waiter holds no
+/// proof material, and the global window bounds how many can wait.
+const PROOF_QUOTE_WAIT: Duration = Duration::from_secs(5);
 static PROOF_QUOTE_SLOT: LazyLock<tokio::sync::Semaphore> =
     LazyLock::new(|| tokio::sync::Semaphore::new(1));
 static PROOF_RATE: LazyLock<Mutex<ProofRate>> = LazyLock::new(|| Mutex::new(ProofRate::default()));
@@ -60,25 +68,65 @@ struct ProofRate {
 }
 
 impl ProofRate {
-    fn allow(&mut self, source: IpAddr, now: Instant) -> bool {
+    /// Admits the request, or returns how long until the window that refused
+    /// it has room again.
+    fn allow(&mut self, source: IpAddr, now: Instant) -> Result<(), Duration> {
         self.global
-            .retain(|seen| now.saturating_duration_since(*seen) < Duration::from_secs(60));
+            .retain(|seen| now.saturating_duration_since(*seen) < PROOF_RATE_WINDOW);
         self.sources.retain(|_, seen| {
-            seen.retain(|instant| {
-                now.saturating_duration_since(*instant) < Duration::from_secs(60)
-            });
+            seen.retain(|instant| now.saturating_duration_since(*instant) < PROOF_RATE_WINDOW);
             !seen.is_empty()
         });
-        let source_window = self.sources.entry(source).or_default();
-        if self.global.len() >= PROOF_GLOBAL_PER_MINUTE
-            || source_window.len() >= PROOF_PER_SOURCE_PER_MINUTE
-        {
-            return false;
+        // Entries are pushed in time order, so the front one expires first.
+        let full_for = |seen: &VecDeque<Instant>, limit: usize| {
+            (seen.len() >= limit)
+                .then(|| PROOF_RATE_WINDOW.saturating_sub(now.saturating_duration_since(seen[0])))
+        };
+        let global_wait = full_for(&self.global, PROOF_GLOBAL_PER_MINUTE);
+        let source_wait = self
+            .sources
+            .get(&source)
+            .and_then(|seen| full_for(seen, PROOF_PER_SOURCE_PER_MINUTE));
+        if let Some(wait) = global_wait.max(source_wait) {
+            return Err(wait);
         }
         self.global.push_back(now);
-        source_window.push_back(now);
-        true
+        if proof_source_identifies_client(source) {
+            self.sources.entry(source).or_default().push_back(now);
+        }
+        Ok(())
     }
+}
+
+/// Whether `source` can stand for one client. Public TLS reaches the pod
+/// through a passthrough edge proxy that does not forward the client address,
+/// so Caddy reports the proxy's cluster-internal address for every client. An
+/// address that is not publicly routable is such an intermediary: it counts
+/// only against the global window, never as one source.
+fn proof_source_identifies_client(source: IpAddr) -> bool {
+    match source.to_canonical() {
+        IpAddr::V4(ip) => {
+            let shared_address_space = ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64;
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_unspecified()
+                || shared_address_space)
+        }
+        IpAddr::V6(ip) => {
+            !(ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_unique_local()
+                || ip.is_unicast_link_local())
+        }
+    }
+}
+
+async fn proof_quote_slot(
+    slot: &tokio::sync::Semaphore,
+    wait: Duration,
+) -> Option<tokio::sync::SemaphorePermit<'_>> {
+    tokio::time::timeout(wait, slot.acquire()).await.ok()?.ok()
 }
 
 #[derive(serde::Deserialize)]
@@ -360,15 +408,29 @@ fn bytes_response(status: u16, body: Vec<u8>, content_type: &str) -> Response {
 
 fn proof_json_response(status: u16, error: &str) -> Response {
     let body = serde_json::to_vec(&json!({"error": error})).unwrap_or_default();
-    let mut builder = HttpResponse::builder()
+    HttpResponse::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
         .header(header::CACHE_CONTROL, "no-store")
-        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*");
-    if status == 429 {
-        builder = builder.header(header::RETRY_AFTER, "60");
-    }
-    builder.body(Body::from(body)).unwrap().into_response()
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .body(Body::from(body))
+        .unwrap()
+        .into_response()
+}
+
+/// `429 rate_limited` with the whole seconds until the refusing window has
+/// room again, rounded up so a client that waits exactly that long is admitted.
+fn proof_rate_limited_response(wait: Duration) -> Response {
+    let seconds = wait.as_secs() + u64::from(wait.subsec_nanos() > 0);
+    let mut response = proof_json_response(429, "rate_limited");
+    let headers = response.headers_mut();
+    headers.insert(header::RETRY_AFTER, seconds.max(1).into());
+    // Cross-origin verifier pages can read the delay only if it is exposed.
+    headers.insert(
+        header::ACCESS_CONTROL_EXPOSE_HEADERS,
+        header::HeaderValue::from_static("Retry-After"),
+    );
+    response
 }
 
 fn proof_source(headers: &HeaderMap, peer: SocketAddr) -> IpAddr {
@@ -452,12 +514,20 @@ pub async fn proof_bundle(
         Err(error) => return proof_json_response(400, error),
     };
     let source = proof_source(&headers, peer);
-    if !PROOF_RATE
-        .lock()
-        .is_ok_and(|mut rate| rate.allow(source, Instant::now()))
-    {
-        return proof_json_response(429, "rate_limited");
+    let admitted = match PROOF_RATE.lock() {
+        Ok(mut rate) => rate.allow(source, Instant::now()),
+        Err(_) => Err(PROOF_RATE_WINDOW),
+    };
+    if let Err(wait) = admitted {
+        return proof_rate_limited_response(wait);
     }
+    // Taken before the proof material is read, so queued requests stay small.
+    // No Retry-After on quote_busy: the slot frees when the in-flight quote
+    // finishes, which is not known in advance, and this request has already
+    // waited.
+    let Some(quote_slot) = proof_quote_slot(&PROOF_QUOTE_SLOT, PROOF_QUOTE_WAIT).await else {
+        return proof_json_response(429, "quote_busy");
+    };
 
     let material_path = std::env::var("PROOF_MATERIAL_PATH")
         .unwrap_or_else(|_| "/etc/enclava-verification/verification-material.ce".into());
@@ -509,10 +579,6 @@ pub async fn proof_bundle(
         Sha256::digest(spki).into()
     };
 
-    let quote_slot = match PROOF_QUOTE_SLOT.try_acquire() {
-        Ok(slot) => slot,
-        Err(_) => return proof_json_response(429, "quote_busy"),
-    };
     let receipt_public_key = state.receipt_signer.verifying_key().to_bytes();
     let report_data = build_report_data(
         origin.strip_prefix("https://").expect("HTTPS origin"),
@@ -947,14 +1013,22 @@ fn validate_bootstrap_signature(
         .map_err(|_| OwnershipError::Envelope("bootstrap_signature_mismatch".to_string()))
 }
 
-async fn load_owner_seed_material(state: &AppState) -> Result<OwnerSeedMaterial, OwnershipError> {
+async fn load_owner_seed_material(
+    state: &AppState,
+    fetch_budget: kbs::FetchRetryBudget,
+) -> Result<OwnerSeedMaterial, OwnershipError> {
     match state.config.owner_ciphertext_backend.as_str() {
         "filesystem" => escrow::load_owner_seed_material_from_files(state).await,
         "kubernetes-secret" => escrow::load_owner_seed_material(state).await,
         "kbs-resource" => {
+            // One deadline per load call, shared by the encrypted and the
+            // sealed fetch: the worst case is +deadline per load, not per
+            // fetch (the issue's ~60 s roll window, once).
+            let retry_deadline = fetch_budget.resolve(&state.config);
             let encrypted = match kbs::fetch_kbs_resource(
                 state,
                 state.config.owner_seed_encrypted_kbs_path.trim(),
+                retry_deadline,
             )
             .await
             {
@@ -976,6 +1050,7 @@ async fn load_owner_seed_material(state: &AppState) -> Result<OwnerSeedMaterial,
             let sealed = match kbs::fetch_kbs_resource(
                 state,
                 state.config.owner_seed_sealed_kbs_path.trim(),
+                retry_deadline,
             )
             .await
             {
@@ -1005,6 +1080,7 @@ async fn load_owner_seed_material(state: &AppState) -> Result<OwnerSeedMaterial,
 async fn refresh_ownership_state(
     state: &AppState,
     force_refresh: bool,
+    fetch_budget: kbs::FetchRetryBudget,
 ) -> Result<OwnershipObservation, OwnershipError> {
     if !(state.ownership.is_password_mode() || state.ownership.is_auto_unlock_mode()) {
         return Ok(OwnershipObservation {
@@ -1018,7 +1094,7 @@ async fn refresh_ownership_state(
         kbs::evict_kbs_cache_entry(state, state.config.owner_seed_sealed_kbs_path.trim()).await;
     }
 
-    let material = load_owner_seed_material(state).await?;
+    let material = load_owner_seed_material(state, fetch_budget).await?;
     // Auto-unlock is hard-disabled: a legacy sealed copy never engages an
     // unlock. Any owner material (password envelope or legacy seal) holds
     // the instance locked — a pod whose only seed material is an obsolete
@@ -1044,7 +1120,12 @@ async fn maybe_refresh_unclaimed_state(state: &AppState) -> Option<Response> {
     if !state.ownership.is_unclaimed() {
         return None;
     }
-    if let Err(err) = refresh_ownership_state(state, true).await {
+    // Status-poll budget: one attempt, no retry. A poll is cheap and the
+    // next poll re-checks; transport failures are never failure-cached
+    // (kbs.rs), so the next poll re-attempts immediately instead of being
+    // served a stale 502. The bridged window belongs to the paths that
+    // actually latch (startup, unlock/recovery, claim/write).
+    if let Err(err) = refresh_ownership_state(state, true, kbs::FetchRetryBudget::Single).await {
         // A refresh that cannot finish must not answer with a state claim,
         // but a transient dependency error (a Trustee roll) must not latch a
         // healthy unclaimed pod terminal either: report the failure for this
@@ -1061,14 +1142,15 @@ async fn maybe_refresh_unclaimed_state(state: &AppState) -> Option<Response> {
 
 async fn load_owner_seed_material_with_revalidation(
     state: &AppState,
+    fetch_budget: kbs::FetchRetryBudget,
 ) -> Result<OwnerSeedMaterial, OwnershipError> {
-    let material = load_owner_seed_material(state).await?;
+    let material = load_owner_seed_material(state, fetch_budget).await?;
     if material.encrypted.is_some() || state.config.owner_ciphertext_backend != "kbs-resource" {
         return Ok(material);
     }
 
-    refresh_ownership_state(state, true).await?;
-    load_owner_seed_material(state).await
+    refresh_ownership_state(state, true, fetch_budget).await?;
+    load_owner_seed_material(state, fetch_budget).await
 }
 
 async fn apply_kbs_owner_seed_update(
@@ -1130,7 +1212,9 @@ async fn update_owner_seed_material(
         }
         "kubernetes-secret" => escrow::update_owner_seed_material(state, encrypted, sealed).await,
         "kbs-resource" => {
-            let previous = load_owner_seed_material(state).await?;
+            // Claim/write path: the bridged budget (the seed being replaced
+            // is load-bearing for this operation's atomicity decisions).
+            let previous = load_owner_seed_material(state, kbs::FetchRetryBudget::Bridged).await?;
             let encrypted_changed = apply_kbs_owner_seed_update(
                 state,
                 &state.config.owner_seed_encrypted_kbs_path,
@@ -1234,6 +1318,26 @@ const INIT_ERROR_MAX_BYTES: usize = 4096;
 /// Independent proxy-side re-check of the producer's Retry-After bound: a
 /// deadline may lie at most 365 days in the future of the observation time.
 const INIT_ERROR_RETRY_AFTER_MAX_FUTURE_SECONDS: i64 = 365 * 24 * 60 * 60;
+/// The fixed failing-step vocabulary the init's error file may carry on
+/// the `failed_step` key (cap#428). The step is a SIBLING of the code,
+/// never a replacement: only an exact match against this table is kept,
+/// and an unrecognized value never affects the rest of the diagnostic.
+/// PAIRED COPIES of this contract: the producer's `InitFailedStep::as_str`
+/// (enclava-labs/cap, crates/enclava-init/src/safe_diagnostics.rs) and the
+/// CLI's `TERMINAL_BOOTSTRAP_FAILED_STEPS` (enclava-labs/cap,
+/// crates/enclava-cli/src/tee_client.rs). The three hand-maintained copies
+/// are pinned together by `init_failed_steps_match_the_producer_contract`.
+const INIT_FAILED_STEPS: [&str; 8] = [
+    "tls_decode_failed",
+    "tls_validate_failed",
+    "tls_write_failed",
+    "tls_handoff_failed",
+    "bind_sentinel_failed",
+    "bind_source_failed",
+    "bind_target_create_failed",
+    "bind_mount_failed",
+];
+
 const INIT_ERROR_CODE_RATE_LIMITED: &str = "acme_rate_limited";
 const INIT_ERROR_CODE_CERTIFICATE_ISSUANCE_FAILED: &str = "acme_certificate_issuance_failed";
 const INIT_ERROR_CODE_INIT_FAILED: &str = "enclava_init_failed";
@@ -1267,6 +1371,7 @@ const INIT_STAGE_VOCABULARY: [&str; 12] = [
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BootstrapInitError {
     code: &'static str,
+    step: Option<&'static str>,
     retry_after: Option<String>,
 }
 
@@ -1277,18 +1382,25 @@ impl BootstrapInitError {
     fn generic() -> Self {
         Self {
             code: INIT_ERROR_CODE_INIT_FAILED,
+            step: None,
             retry_after: None,
         }
     }
 
-    /// Exact wire contract for the `bootstrap_error` status object: only the
-    /// three documented fields, nothing echoed from the error file.
+    /// Exact wire contract for the `bootstrap_error` status object: the
+    /// three documented fields plus `failed_step`, emitted ONLY when the
+    /// error file carried an allowlisted step literal — nothing echoed
+    /// from the error file.
     fn status_json(&self) -> Value {
-        json!({
+        let mut object = json!({
             "error": self.code,
             "terminal": true,
             "retry_after": self.retry_after,
-        })
+        });
+        if let Some(step) = self.step {
+            object["failed_step"] = json!(step);
+        }
+        object
     }
 
     /// Stable, fixed-vocabulary detail for ownership error strings and logs.
@@ -1308,7 +1420,9 @@ impl BootstrapInitError {
 /// bytes can reach status responses or error strings. An invalid `retry_after`
 /// value (bad format, wrong type, or outside the producer bound) degrades to
 /// `null` while the recognized safe terminal code is retained; the raw value
-/// is never echoed.
+/// is never echoed. The `failed_step` sibling (cap#428) is kept only on an
+/// exact match against the fixed step vocabulary and never influences the
+/// code, the deadline, or the collapse decision.
 fn parse_bootstrap_init_error(bytes: &[u8]) -> BootstrapInitError {
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1338,6 +1452,21 @@ fn parse_bootstrap_init_error_at(bytes: &[u8], now_unix: i64) -> BootstrapInitEr
     if fields.get("terminal").and_then(Value::as_bool) != Some(true) {
         return BootstrapInitError::generic();
     }
+    // The failing step (cap#428): a SIBLING field, kept only for the
+    // generic init failure (the producer's contract: a broker failure
+    // keeps its acme code and carries no step) and only on an exact match
+    // against the fixed vocabulary. A non-string, unknown, lookalike,
+    // prefixed, or overlong value is simply dropped — the diagnostic is
+    // otherwise completely unaffected (never collapsed).
+    let step = (code == INIT_ERROR_CODE_INIT_FAILED)
+        .then(|| {
+            fields
+                .get("failed_step")
+                .and_then(Value::as_str)
+                .and_then(|step| INIT_FAILED_STEPS.iter().find(|known| **known == step))
+                .copied()
+        })
+        .flatten();
     let retry_after = match fields.get("retry_after") {
         None | Some(Value::Null) => None,
         // An invalid deadline (bad format, wrong type, or outside the
@@ -1348,7 +1477,11 @@ fn parse_bootstrap_init_error_at(bytes: &[u8], now_unix: i64) -> BootstrapInitEr
         }
         Some(_) => None,
     };
-    BootstrapInitError { code, retry_after }
+    BootstrapInitError {
+        code,
+        step,
+        retry_after,
+    }
 }
 
 /// A deadline is valid only if it parses as the canonical broker format and
@@ -1928,7 +2061,11 @@ pub async fn attestation(
 pub async fn cdh_resource(State(state): State<AppState>, Path(path): Path<String>) -> Response {
     let cache_key = path.trim_start_matches('/');
 
-    match kbs::fetch_kbs_resource(&state, cache_key).await {
+    // CDH passthrough: single attempt, no retry. This path serves generic
+    // CDH resource reads; it must not inherit the bridged owner-seed
+    // window, and transport failures are never failure-cached (kbs.rs), so
+    // the next passthrough re-attempts upstream.
+    match kbs::fetch_kbs_resource(&state, cache_key, None).await {
         Ok((body, content_type, status)) => bytes_response(status, body, &content_type),
         Err((_status, error_json)) => json_response(502, &error_json),
     }
@@ -1968,7 +2105,7 @@ pub async fn initialize_ownership_state(state: &AppState) {
         .min(startup_deadline);
         let refreshed = match tokio::time::timeout_at(
             refresh_deadline,
-            refresh_ownership_state(state, force_refresh),
+            refresh_ownership_state(state, force_refresh, kbs::FetchRetryBudget::Bridged),
         )
         .await
         {
@@ -2100,9 +2237,11 @@ pub async fn unlock(
                 // One retry after a session-flavored failure: the first
                 // refresh can repair the KBS session mid-flight (the probe
                 // re-attests) and only the second read succeeds.
-                let mut refreshed = refresh_ownership_state(&state, true).await;
+                let mut refreshed =
+                    refresh_ownership_state(&state, true, kbs::FetchRetryBudget::Bridged).await;
                 if refreshed.is_err() {
-                    refreshed = refresh_ownership_state(&state, true).await;
+                    refreshed =
+                        refresh_ownership_state(&state, true, kbs::FetchRetryBudget::Bridged).await;
                 }
                 match refreshed {
                     Ok(observation) => match state
@@ -2260,32 +2399,38 @@ async fn unlock_password_mode(state: &AppState, password: &mut Zeroizing<Vec<u8>
         }
     };
 
-    let owner_seed_resource = match load_owner_seed_material_with_revalidation(state).await {
-        Ok(material) => match material.encrypted {
-            Some(resource) => resource,
-            None if material.sealed.is_some() => {
-                // Fail closed: an owner seed still exists as a legacy sealed
-                // copy. It must never become claimable or be replaced by a
-                // fresh seed; mnemonic recovery is the way back.
-                state.ownership.set_locked();
+    let owner_seed_resource =
+        match load_owner_seed_material_with_revalidation(state, kbs::FetchRetryBudget::Bridged)
+            .await
+        {
+            Ok(material) => match material.encrypted {
+                Some(resource) => resource,
+                None if material.sealed.is_some() => {
+                    // Fail closed: an owner seed still exists as a legacy sealed
+                    // copy. It must never become claimable or be replaced by a
+                    // fresh seed; mnemonic recovery is the way back.
+                    state.ownership.set_locked();
+                    return json_response(
+                        409,
+                        &json!({"error": "owner_seed_recovery_required", "state": "locked"}),
+                    );
+                }
+                None => {
+                    state.ownership.set_unclaimed();
+                    return json_response(
+                        409,
+                        &json!({"error": "unclaimed", "state": "unclaimed"}),
+                    );
+                }
+            },
+            Err(err) => {
+                state.ownership.set_ownership_error(&err);
                 return json_response(
-                    409,
-                    &json!({"error": "owner_seed_recovery_required", "state": "locked"}),
+                    500,
+                    &json!({"error": "unlock_failed", "detail": err.to_string(), "state": "error"}),
                 );
             }
-            None => {
-                state.ownership.set_unclaimed();
-                return json_response(409, &json!({"error": "unclaimed", "state": "unclaimed"}));
-            }
-        },
-        Err(err) => {
-            state.ownership.set_ownership_error(&err);
-            return json_response(
-                500,
-                &json!({"error": "unlock_failed", "detail": err.to_string(), "state": "error"}),
-            );
-        }
-    };
+        };
 
     let owner_seed = match state
         .ownership
@@ -3172,16 +3317,21 @@ pub async fn change_password(
         return response;
     }
 
-    let material = match load_owner_seed_material_with_revalidation(&state).await {
-        Ok(material) if material.encrypted.is_some() => material,
-        Ok(_) => return json_response(409, &json!({"error": "unclaimed", "state": "unclaimed"})),
-        Err(err) => {
-            return json_response(
-                500,
-                &json!({"error": "change_password_failed", "detail": err.to_string()}),
-            )
-        }
-    };
+    let material =
+        match load_owner_seed_material_with_revalidation(&state, kbs::FetchRetryBudget::Bridged)
+            .await
+        {
+            Ok(material) if material.encrypted.is_some() => material,
+            Ok(_) => {
+                return json_response(409, &json!({"error": "unclaimed", "state": "unclaimed"}))
+            }
+            Err(err) => {
+                return json_response(
+                    500,
+                    &json!({"error": "change_password_failed", "detail": err.to_string()}),
+                )
+            }
+        };
 
     let old_wrap_key = match state
         .ownership
@@ -3286,15 +3436,18 @@ pub async fn recover(
             )
         }
     };
-    let had_envelope = match load_owner_seed_material_with_revalidation(&state).await {
-        Ok(material) => material.encrypted.is_some(),
-        Err(err) => {
-            return json_response(
-                500,
-                &json!({"error": "recover_failed", "detail": err.to_string()}),
-            )
-        }
-    };
+    let had_envelope =
+        match load_owner_seed_material_with_revalidation(&state, kbs::FetchRetryBudget::Bridged)
+            .await
+        {
+            Ok(material) => material.encrypted.is_some(),
+            Err(err) => {
+                return json_response(
+                    500,
+                    &json!({"error": "recover_failed", "detail": err.to_string()}),
+                )
+            }
+        };
     // Validate and build the replacement envelope before asking init to unlock.
     // Configuration or KDF failures must not have workload side effects.
     let mut new_password = take_secret_bytes(&mut payload.new_password);
@@ -3437,16 +3590,21 @@ pub async fn disable_auto_unlock(
     if let Some(response) = begin_rate_limited_secret_operation(&state) {
         return response;
     }
-    let material = match load_owner_seed_material_with_revalidation(&state).await {
-        Ok(material) if material.encrypted.is_some() => material,
-        Ok(_) => return json_response(409, &json!({"error": "unclaimed", "state": "unclaimed"})),
-        Err(err) => {
-            return json_response(
-                500,
-                &json!({"error": "disable_auto_unlock_failed", "detail": err.to_string()}),
-            )
-        }
-    };
+    let material =
+        match load_owner_seed_material_with_revalidation(&state, kbs::FetchRetryBudget::Bridged)
+            .await
+        {
+            Ok(material) if material.encrypted.is_some() => material,
+            Ok(_) => {
+                return json_response(409, &json!({"error": "unclaimed", "state": "unclaimed"}))
+            }
+            Err(err) => {
+                return json_response(
+                    500,
+                    &json!({"error": "disable_auto_unlock_failed", "detail": err.to_string()}),
+                )
+            }
+        };
     let wrap_key = match state
         .ownership
         .derive_password_wrap_key(&mut password, &state.config.instance_id)
@@ -3565,6 +3723,10 @@ pub async fn config_put(
     if let Err(response) = require_config_storage_ready(&state).await {
         return response;
     }
+    let _generation_guard = match enforce_config_generation(&state, claims.deployment_generation) {
+        Ok(guard) => guard,
+        Err(error) => return config_generation_rejection(error),
+    };
     let config_dir = std::path::Path::new(&state.config.cap_config_dir);
     let config_options =
         crate::config_store::ConfigStoreOptions::with_file_gid(state.config.cap_config_file_gid);
@@ -3623,6 +3785,10 @@ pub async fn config_delete(
     if let Err(response) = require_config_storage_ready(&state).await {
         return response;
     }
+    let _generation_guard = match enforce_config_generation(&state, claims.deployment_generation) {
+        Ok(guard) => guard,
+        Err(error) => return config_generation_rejection(error),
+    };
     let config_dir = std::path::Path::new(&state.config.cap_config_dir);
     match crate::config_store::delete_config(config_dir, &key) {
         Ok(existed) => {
@@ -3646,6 +3812,45 @@ pub async fn config_delete(
         Err(e) => json_response(
             500,
             &json!({"error": "config_delete_failed", "detail": e.to_string()}),
+        ),
+    }
+}
+
+fn enforce_config_generation(
+    state: &AppState,
+    token_generation: Option<i64>,
+) -> Result<
+    crate::generation_fence::ConfigGenerationGuard,
+    crate::generation_fence::GenerationFenceError,
+> {
+    let config_dir = std::path::Path::new(&state.config.cap_config_dir);
+    crate::generation_fence::admit_and_hold(config_dir, token_generation)
+}
+
+fn config_generation_rejection(error: crate::generation_fence::GenerationFenceError) -> Response {
+    match error {
+        crate::generation_fence::GenerationFenceError::Superseded {
+            token_generation,
+            accepted_generation,
+        } => json_response(
+            403,
+            &json!({
+                "error": "config_generation_superseded",
+                "detail": "config token deployment_generation is older than the generation this TEE has already accepted",
+                "token_generation": token_generation,
+                "accepted_generation": accepted_generation,
+            }),
+        ),
+        crate::generation_fence::GenerationFenceError::Invalid => json_response(
+            401,
+            &json!({
+                "error": "invalid_deployment_generation",
+                "detail": "config token deployment_generation must be non-negative",
+            }),
+        ),
+        error => json_response(
+            500,
+            &json!({"error": "config_generation_fence_failed", "detail": error.to_string()}),
         ),
     }
 }
@@ -3859,10 +4064,10 @@ mod tests {
         let source = "192.0.2.1".parse().unwrap();
         let now = Instant::now();
         for _ in 0..PROOF_PER_SOURCE_PER_MINUTE {
-            assert!(rate.allow(source, now));
+            assert!(rate.allow(source, now).is_ok());
         }
-        assert!(!rate.allow(source, now));
-        assert!(rate.allow(source, now + Duration::from_secs(61)));
+        assert!(rate.allow(source, now).is_err());
+        assert!(rate.allow(source, now + Duration::from_secs(61)).is_ok());
     }
 
     #[test]
@@ -3870,9 +4075,69 @@ mod tests {
         let mut rate = ProofRate::default();
         let now = Instant::now();
         for source in 0..PROOF_GLOBAL_PER_MINUTE {
-            assert!(rate.allow(IpAddr::from([192, 0, 2, source as u8]), now));
+            assert!(rate
+                .allow(
+                    IpAddr::from([198, 18, (source >> 8) as u8, source as u8]),
+                    now
+                )
+                .is_ok());
         }
-        assert!(!rate.allow(IpAddr::from([198, 51, 100, 1]), now));
+        assert!(rate.allow(IpAddr::from([198, 51, 100, 1]), now).is_err());
+    }
+
+    #[test]
+    fn proof_rate_limit_reports_when_the_refusing_window_frees() {
+        let mut rate = ProofRate::default();
+        let source = "192.0.2.1".parse().unwrap();
+        let start = Instant::now();
+        assert!(rate.allow(source, start).is_ok());
+        for _ in 1..PROOF_PER_SOURCE_PER_MINUTE {
+            assert!(rate.allow(source, start + Duration::from_secs(5)).is_ok());
+        }
+        // The oldest request is 20.5s old, so the window frees in 39.5s.
+        let wait = rate
+            .allow(source, start + Duration::from_millis(20_500))
+            .unwrap_err();
+        assert_eq!(wait, Duration::from_millis(39_500));
+
+        let response = proof_rate_limited_response(wait);
+        assert_eq!(response.status().as_u16(), 429);
+        assert_eq!(response.headers()[header::RETRY_AFTER], "40");
+        assert_eq!(
+            response.headers()[header::ACCESS_CONTROL_EXPOSE_HEADERS],
+            "Retry-After"
+        );
+        // Waiting exactly the advertised time is enough to be admitted.
+        assert!(rate
+            .allow(source, start + Duration::from_millis(60_500))
+            .is_ok());
+    }
+
+    #[test]
+    fn proof_gateway_address_is_limited_only_by_the_global_window() {
+        for gateway in ["10.0.0.1", "100.64.0.7", "::ffff:10.0.0.1", "fd00::1"] {
+            let gateway: IpAddr = gateway.parse().unwrap();
+            let mut rate = ProofRate::default();
+            let now = Instant::now();
+            for _ in 0..PROOF_GLOBAL_PER_MINUTE {
+                assert!(rate.allow(gateway, now).is_ok(), "{gateway}");
+            }
+            assert_eq!(rate.allow(gateway, now), Err(PROOF_RATE_WINDOW));
+        }
+    }
+
+    #[tokio::test]
+    async fn proof_quote_slot_waits_for_the_in_flight_quote() {
+        let slot = tokio::sync::Semaphore::new(1);
+        let in_flight = slot.acquire().await.unwrap();
+        assert!(proof_quote_slot(&slot, Duration::from_millis(10))
+            .await
+            .is_none());
+        let (queued, ()) = tokio::join!(proof_quote_slot(&slot, Duration::from_secs(5)), async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(in_flight);
+        });
+        assert!(queued.is_some());
     }
 
     #[test]
@@ -4105,6 +4370,274 @@ mod tests {
                 .and_then(Value::as_str),
             Some("unclaimed")
         );
+    }
+
+    /// How the stub answers the sealed-seed path.
+    enum SealedStub {
+        /// Sustained transport outage on the sealed path.
+        Drop,
+        /// The sealed seed is absent upstream.
+        Serve404,
+    }
+
+    /// A raw-TCP KBS stub for the seed paths the axum test API server
+    /// cannot shape: transport drops on the encrypted path that settle,
+    /// plus a sealed path that either keeps dropping or reports 404. The
+    /// per-path accept counters pin attempt counts without timing
+    /// assumptions. The encrypted path serves after `encrypted_drops`
+    /// dropped connections.
+    async fn spawn_seed_blip_kbs_stub(
+        encrypted_drops: usize,
+        sealed: SealedStub,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use std::sync::atomic::Ordering;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind seed-blip stub");
+        let addr = listener.local_addr().expect("seed-blip stub addr");
+        let encrypted_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let sealed_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let enc_counter = encrypted_hits.clone();
+        let sealed_counter = sealed_hits.clone();
+        let server = tokio::spawn(async move {
+            let mut encrypted_served = 0_usize;
+            loop {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut head = [0_u8; 2048];
+                let mut read = 0_usize;
+                // Read the request head so the path is known (bounded).
+                loop {
+                    use tokio::io::AsyncReadExt;
+                    let n = sock.read(&mut head).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    read += n;
+                    if head[..read].windows(4).any(|w| w == b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let request = String::from_utf8_lossy(&head[..read]).to_string();
+                if request.contains("seed-encrypted") {
+                    encrypted_served += 1;
+                    enc_counter.fetch_add(1, Ordering::SeqCst);
+                    if encrypted_served > encrypted_drops {
+                        use tokio::io::AsyncWriteExt;
+                        let body = b"encrypted-seed-material";
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(response.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                    }
+                    drop(sock); // else: reset mid-request
+                } else {
+                    sealed_counter.fetch_add(1, Ordering::SeqCst);
+                    if matches!(sealed, SealedStub::Serve404) {
+                        use tokio::io::AsyncWriteExt;
+                        let body = b"not found";
+                        let response = format!(
+                            "HTTP/1.1 404 Not Found\r\ncontent-type: text/plain\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(response.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                    }
+                    drop(sock); // else: reset mid-request
+                }
+            }
+        });
+        (
+            format!("http://{addr}"),
+            encrypted_hits,
+            sealed_hits,
+            server,
+        )
+    }
+
+    #[tokio::test]
+    async fn load_owner_seed_material_bridges_blip_within_one_shared_deadline() {
+        use std::sync::atomic::Ordering;
+
+        // The encrypted seed is served after a 30-connection blip (~0.30 s
+        // at the 0.01 s test sleep); the sealed path stays down. ONE
+        // deadline covers the whole load: the sealed fetch retries only in
+        // the window's remainder (~0.2 s => ~20 attempts) — a per-fetch
+        // deadline would give it a fresh ~0.5 s window (~50 attempts).
+        let (base_url, enc_hits, sealed_hits, server) =
+            spawn_seed_blip_kbs_stub(30, SealedStub::Drop).await;
+        let signal_dir = test_signal_dir("load-shared-deadline");
+        let state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            base_url,
+            Some("default/instance-test-01-owner/seed-encrypted".to_string()),
+        );
+
+        let started = tokio::time::Instant::now();
+        let error = load_owner_seed_material(&state, kbs::FetchRetryBudget::Bridged)
+            .await
+            .expect_err("a sealed path that stays down must surface, not succeed");
+        let elapsed = started.elapsed();
+
+        // The latched class is pinned (D4-i): the operator-facing string
+        // keeps naming the transport class.
+        assert_eq!(
+            error.to_string(),
+            "owner_seed_unavailable: kbs_resource_unreachable"
+        );
+        assert_eq!(
+            enc_hits.load(Ordering::SeqCst),
+            31,
+            "30 blip drops bridged, then the encrypted seed was served"
+        );
+        let sealed_attempts = sealed_hits.load(Ordering::SeqCst);
+        assert!(
+            sealed_attempts >= 2,
+            "the sealed fetch did retry in the window's remainder"
+        );
+        assert!(
+            sealed_attempts < 30,
+            "the deadline is shared across the load's fetches: the sealed path got the remainder of ONE window (found {sealed_attempts}; a per-fetch deadline would be ~50)"
+        );
+        assert!(
+            elapsed.as_secs_f64() < 0.7,
+            "one window total, not one per fetch (found {elapsed:?})"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn initialize_ownership_state_bridges_transient_kbs_blip_without_latching() {
+        use std::sync::atomic::Ordering;
+
+        // The boot flavor of issue #18: the encrypted seed serves after a
+        // short blip, the sealed seed is absent (404). Startup bridges the
+        // blip within the budget and ends LOCKED — no
+        // ownership_error latch.
+        let (base_url, enc_hits, _sealed_hits, server) =
+            spawn_seed_blip_kbs_stub(2, SealedStub::Serve404).await;
+        let signal_dir = test_signal_dir("startup-bridges-blip");
+        let state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            base_url,
+            Some("default/instance-test-01-owner/seed-encrypted".to_string()),
+        );
+
+        initialize_ownership_state(&state).await;
+
+        assert_eq!(
+            state
+                .ownership
+                .state_json()
+                .get("state")
+                .and_then(Value::as_str),
+            Some("locked"),
+            "startup bridged the blip and locked, instead of latching ownership_error"
+        );
+        assert_eq!(
+            enc_hits.load(Ordering::SeqCst),
+            3,
+            "two dropped connections bridged, then served"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn cdh_resource_passthrough_single_attempt_not_cached() {
+        use std::sync::atomic::Ordering;
+
+        // The CDH passthrough must NOT inherit the bridged window: one
+        // attempt per call, and transport failures are never
+        // failure-cached, so the next passthrough re-attempts upstream.
+        let (base_url, enc_hits, _sealed, server) =
+            spawn_seed_blip_kbs_stub(usize::MAX, SealedStub::Drop).await;
+        let signal_dir = test_signal_dir("cdh-passthrough-single");
+        let state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            base_url,
+            Some("default/instance-test-01-owner/seed-encrypted".to_string()),
+        );
+
+        let path = "default/instance-test-01-owner/seed-encrypted".to_string();
+        let response = cdh_resource(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(path.clone()),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let body = read_json(response).await;
+        assert_eq!(body["error"], "kbs_resource_unreachable");
+        assert_eq!(
+            enc_hits.load(Ordering::SeqCst),
+            1,
+            "a passthrough call makes exactly one attempt"
+        );
+
+        let response = cdh_resource(
+            axum::extract::State(state.clone()),
+            axum::extract::Path(path),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            enc_hits.load(Ordering::SeqCst),
+            2,
+            "the second passthrough re-attempted upstream: no failure-cache entry"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn status_poll_refresh_single_attempt_not_cached() {
+        use std::sync::atomic::Ordering;
+
+        // The unclaimed status-poll path must NOT inherit the bridged
+        // window: one attempt per poll, reported (not latched) for that
+        // request; the next poll re-attempts because transport failures
+        // are never failure-cached.
+        let (base_url, enc_hits, _sealed, server) =
+            spawn_seed_blip_kbs_stub(usize::MAX, SealedStub::Drop).await;
+        let signal_dir = test_signal_dir("status-poll-single");
+        let state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            base_url,
+            Some("default/instance-test-01-owner/seed-encrypted".to_string()),
+        );
+        state.ownership.set_unclaimed();
+
+        let response = maybe_refresh_unclaimed_state(&state).await;
+        assert_eq!(
+            enc_hits.load(Ordering::SeqCst),
+            1,
+            "a status poll makes exactly one fetch attempt"
+        );
+        let response = response.expect("a down KBS must fail the poll, not answer a state claim");
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = read_json(response).await;
+        assert_eq!(body["error"], "owner_seed_refresh_unavailable");
+
+        let _ = maybe_refresh_unclaimed_state(&state).await;
+        assert_eq!(
+            enc_hits.load(Ordering::SeqCst),
+            2,
+            "the next poll re-attempted upstream: no failure-cache entry"
+        );
+
+        server.abort();
     }
 
     /// Password-mode state whose CDH passthrough stays reachable while the
@@ -7396,7 +7929,7 @@ mod tests {
             .begin_recovery_verification()
             .expect("reserve unclaimed recovery");
 
-        refresh_ownership_state(&state, true)
+        refresh_ownership_state(&state, true, kbs::FetchRetryBudget::Bridged)
             .await
             .expect("refresh missing KBS envelope");
 
@@ -9132,6 +9665,7 @@ mod tests {
             scopes: vec![scope.to_string()],
             iat: now,
             exp: now + 300,
+            deployment_generation: None,
         }
     }
 
@@ -9194,6 +9728,50 @@ mod tests {
         // Verify file was written
         let content = fs::read(dir.join("DATABASE_URL")).expect("config file should exist");
         assert_eq!(content, b"postgres://localhost/mydb");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn config_put_and_delete_reject_a_superseded_deployment_generation() {
+        let dir = test_config_dir("put-generation-fence");
+        let state = build_config_test_state(&dir);
+        let mut current = test_api_claims("instance-test-01", "config:write");
+        current.deployment_generation = Some(12);
+
+        let response = config_put(
+            State(state.clone()),
+            crate::jwt::ConfigAuth(current.clone()),
+            Path("SSH_AUTHORIZED_KEYS".to_string()),
+            Bytes::from_static(b"ssh-ed25519 AAAA newer"),
+        )
+        .await;
+        let body = read_json(response).await;
+        assert_eq!(body["status"], "ok");
+
+        let mut stale = test_api_claims("instance-test-01", "config:write");
+        stale.deployment_generation = Some(11);
+        let rejected = config_put(
+            State(state.clone()),
+            crate::jwt::ConfigAuth(stale.clone()),
+            Path("SSH_AUTHORIZED_KEYS".to_string()),
+            Bytes::from_static(b"ssh-ed25519 AAAA stale"),
+        )
+        .await;
+        let rejected_body = read_json(rejected).await;
+        assert_eq!(rejected_body["error"], "config_generation_superseded");
+        let content = fs::read(dir.join("SSH_AUTHORIZED_KEYS")).expect("newer write remains");
+        assert_eq!(content, b"ssh-ed25519 AAAA newer");
+
+        let deleted = config_delete(
+            State(state),
+            crate::jwt::ConfigAuth(stale),
+            Path("SSH_AUTHORIZED_KEYS".to_string()),
+        )
+        .await;
+        let deleted_body = read_json(deleted).await;
+        assert_eq!(deleted_body["error"], "config_generation_superseded");
+        assert!(dir.join("SSH_AUTHORIZED_KEYS").exists());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -10253,6 +10831,7 @@ mod tests {
             scopes: vec!["teardown".to_string()],
             iat: 0,
             exp: u64::MAX,
+            deployment_generation: None,
         };
 
         // A DELETE that finds the resource already absent converges.
@@ -10302,5 +10881,268 @@ mod tests {
         assert_eq!(body["deleted"], json!([]));
 
         server.abort();
+    }
+
+    // --- cap#428: the allowlisted failed_step sibling ---
+
+    #[test]
+    fn init_failed_steps_match_the_producer_contract() {
+        // An INDEPENDENT literal, not the constant under test: if someone
+        // edits INIT_FAILED_STEPS (a typo, a duplicate, a dropped entry),
+        // this pin catches the drift against the producer's contract
+        // (cap's InitFailedStep::as_str) even though every other test
+        // builds its inputs from the constant and would pass vacuously.
+        // The producer's rendered literal, from its own contract test, is
+        // exercised end-to-end by the exact-match parse test below.
+        assert_eq!(
+            INIT_FAILED_STEPS,
+            [
+                "tls_decode_failed",
+                "tls_validate_failed",
+                "tls_write_failed",
+                "tls_handoff_failed",
+                "bind_sentinel_failed",
+                "bind_source_failed",
+                "bind_target_create_failed",
+                "bind_mount_failed",
+            ]
+        );
+        assert!(
+            INIT_FAILED_STEPS.iter().all(|step| INIT_FAILED_STEPS
+                .iter()
+                .filter(|other| **other == *step)
+                .count()
+                == 1),
+            "no duplicates in the step vocabulary"
+        );
+    }
+
+    #[test]
+    fn parse_keeps_each_allowlisted_failed_step_on_an_exact_match() {
+        let now_unix = 1_800_000_000i64;
+        for step in INIT_FAILED_STEPS {
+            let payload = format!(
+                r#"{{"error":"enclava_init_failed","terminal":true,"failed_step":"{step}"}}"#
+            );
+            let parsed = parse_bootstrap_init_error_at(payload.as_bytes(), now_unix);
+            assert_eq!(parsed.code, "enclava_init_failed");
+            assert_eq!(parsed.step, Some(step));
+        }
+    }
+
+    #[test]
+    fn parse_drops_unrecognized_failed_step_values_without_collapsing() {
+        let now_unix = 1_800_000_000i64;
+        for step in [
+            "tls_decode_failed ",
+            " tls_decode_failed",
+            "TLS_DECODE_FAILED",
+            "tls_decode_failed2",
+            "tls-decode-failed",
+            "enclava_init_failed",
+            "provider said: ROFS",
+            "tls_decode_failedX00",
+            &"x".repeat(300),
+        ] {
+            let payload = format!(
+                r#"{{"error":"enclava_init_failed","terminal":true,"failed_step":"{step}","retry_after":null}}"#
+            );
+            let parsed = parse_bootstrap_init_error_at(payload.as_bytes(), now_unix);
+            assert_eq!(parsed.code, "enclava_init_failed");
+            assert_eq!(parsed.step, None, "unrecognized step must drop: {step:?}");
+            assert_eq!(parsed.retry_after, None);
+        }
+        // Non-string and object values drop the same way. The last case is
+        // the cross-wire shape: an acme code carrying a step literal — the
+        // step still drops, the broker code stays.
+        let payloads: Vec<&[u8]> = vec![
+            br#"{"error":"enclava_init_failed","terminal":true,"failed_step":42}"#,
+            br#"{"error":"enclava_init_failed","terminal":true,"failed_step":null}"#,
+            br#"{"error":"enclava_init_failed","terminal":true,"failed_step":{"step":"tls_decode_failed"}}"#,
+            br#"{"error":"enclava_init_failed","terminal":true,"failed_step":["tls_decode_failed"]}"#,
+            br#"{"error":"acme_rate_limited","terminal":true,"failed_step":"tls_decode_failed"}"#,
+        ];
+        for payload in payloads {
+            let parsed = parse_bootstrap_init_error_at(payload, now_unix);
+            assert_eq!(parsed.step, None, "value must drop: {payload:?}");
+        }
+    }
+
+    #[test]
+    fn parse_keeps_the_step_and_the_deadline_independently() {
+        let now_unix = 1_800_000_000i64;
+        // The producer's goal-state shape: a validated deadline on the
+        // broker code (no step ever rides an acme code — the gate drops
+        // it even when a mixed payload carries one).
+        let parsed = parse_bootstrap_init_error_at(
+            br#"{"error":"acme_rate_limited","terminal":true,"retry_after":"2027-06-15T08:00:00Z","failed_step":"tls_validate_failed"}"#,
+            now_unix,
+        );
+        assert_eq!(parsed.code, "acme_rate_limited");
+        assert_eq!(parsed.step, None);
+        assert_eq!(parsed.retry_after.as_deref(), Some("2027-06-15T08:00:00Z"));
+        // And the init failure's own shape: the step rides the generic
+        // code with no deadline.
+        let parsed = parse_bootstrap_init_error_at(
+            br#"{"error":"enclava_init_failed","terminal":true,"failed_step":"tls_validate_failed"}"#,
+            now_unix,
+        );
+        assert_eq!(parsed.code, "enclava_init_failed");
+        assert_eq!(parsed.step, Some("tls_validate_failed"));
+        assert_eq!(parsed.retry_after, None);
+    }
+
+    #[tokio::test]
+    async fn status_reports_the_failed_step_and_merges_the_stage() {
+        let (state, _ready, _error, _dir, _token, _api) = status_test_state_with_init_files(
+            "status-bootstrap-step",
+            Some(b"not-ready\n"),
+            Some(
+                br#"{"error":"enclava_init_failed","terminal":true,"failed_step":"bind_target_create_failed"}"#,
+            ),
+        )
+        .await;
+        fs::write(
+            init_stage_file_from_ready(&state.config.enclava_init_ready_file).expect("derived"),
+            "binding workload mount namespaces\n",
+        )
+        .expect("write stage file");
+
+        let response = status(State(state)).await;
+        assert_eq!(response.status().as_u16(), 200);
+        let body = read_json(response).await;
+        let boot = body.get("bootstrap_error").expect("failure must surface");
+        assert_eq!(
+            boot.get("failed_step").and_then(Value::as_str),
+            Some("bind_target_create_failed")
+        );
+        assert_eq!(
+            boot.get("last_init_stage").and_then(Value::as_str),
+            Some("binding workload mount namespaces")
+        );
+        // The full key set of the merged object: no key beyond the
+        // documented five.
+        let keys: Vec<&str> = boot
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        assert_eq!(
+            sorted,
+            vec![
+                "error",
+                "failed_step",
+                "last_init_stage",
+                "retry_after",
+                "terminal"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn status_omits_failed_step_when_the_file_has_none() {
+        let (state, _ready, _error, _dir, _token, _api) = status_test_state_with_init_files(
+            "status-bootstrap-no-step",
+            Some(b"not-ready\n"),
+            Some(br#"{"error":"enclava_init_failed","terminal":true}"#),
+        )
+        .await;
+        let response = status(State(state)).await;
+        assert_eq!(response.status().as_u16(), 200);
+        let body = read_json(response).await;
+        let boot = body.get("bootstrap_error").expect("failure must surface");
+        assert!(boot.get("failed_step").is_none());
+        assert_eq!(
+            boot.get("error").and_then(Value::as_str),
+            Some("enclava_init_failed")
+        );
+    }
+
+    #[tokio::test]
+    async fn status_unrecognized_failed_step_stays_the_recognized_generic_failure() {
+        // A lookalike/prefixed/overlong/typed step must not collapse the
+        // diagnostic: the generic terminal failure stays, the stage merge
+        // stays, and only the step key is absent.
+        for step_payload in [
+            r#""failed_step":"tls_decode_failed2""#,
+            r#""failed_step":"prefix:tls_decode_failed""#,
+            r#""failed_step":42"#,
+            r#""failed_step":null"#,
+            &format!(r#""failed_step":"{}""#, "x".repeat(300)),
+        ] {
+            let payload =
+                format!(r#"{{"error":"enclava_init_failed","terminal":true,{step_payload}}}"#);
+            let (state, _ready, _error, _dir, _token, _api) = status_test_state_with_init_files(
+                "status-bootstrap-bad-step",
+                Some(b"not-ready\n"),
+                Some(payload.as_bytes()),
+            )
+            .await;
+            fs::write(
+                init_stage_file_from_ready(&state.config.enclava_init_ready_file).expect("derived"),
+                "binding workload mount namespaces\n",
+            )
+            .expect("write stage file");
+
+            let response = status(State(state)).await;
+            assert_eq!(response.status().as_u16(), 200);
+            let body = read_json(response).await;
+            let boot = body.get("bootstrap_error").expect("failure must surface");
+            assert_eq!(
+                boot.get("error").and_then(Value::as_str),
+                Some("enclava_init_failed")
+            );
+            assert!(boot.get("failed_step").is_none());
+            assert_eq!(
+                boot.get("last_init_stage").and_then(Value::as_str),
+                Some("binding workload mount namespaces")
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn status_bootstrap_error_object_never_exceeds_the_documented_key_set() {
+        // The top-level ownership error string stays exactly
+        // enclava_init_failed, and the bootstrap_error object carries no key
+        // beyond error/terminal/retry_after/last_init_stage/failed_step.
+        let (state, _ready, _error, _dir, _token, _api) = status_test_state_with_init_files(
+            "status-bootstrap-key-set",
+            Some(b"not-ready\n"),
+            Some(
+                br#"{"error":"enclava_init_failed","terminal":true,"failed_step":"bind_mount_failed","detail":"SECRET-SYNTHETIC-PROSE"}"#,
+            ),
+        )
+        .await;
+        let response = status(State(state)).await;
+        assert_eq!(response.status().as_u16(), 200);
+        let body = read_json(response).await;
+        let rendered = body.to_string();
+        assert!(
+            !rendered.contains("SECRET-SYNTHETIC-PROSE"),
+            "no extra field may be echoed: {rendered}"
+        );
+        let boot = body.get("bootstrap_error").expect("failure must surface");
+        let keys: Vec<&str> = boot
+            .as_object()
+            .expect("object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        for key in keys {
+            assert!(
+                [
+                    "error",
+                    "terminal",
+                    "retry_after",
+                    "last_init_stage",
+                    "failed_step"
+                ]
+                .contains(&key),
+                "unexpected key {key}"
+            );
+        }
     }
 }

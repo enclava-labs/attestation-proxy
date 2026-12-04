@@ -22,6 +22,8 @@ pub struct Config {
     pub kbs_resource_cache_seconds: f64,
     pub kbs_probe_send_attempts: u32,
     pub kbs_probe_send_retry_sleep_seconds: f64,
+    pub kbs_resource_fetch_deadline_seconds: f64,
+    pub kbs_resource_fetch_retry_sleep_seconds: f64,
     pub kbs_resource_failure_cache_seconds: f64,
     pub attestation_profile: String,
     pub attestation_runtime_class: String,
@@ -133,6 +135,14 @@ impl Config {
             aa_token_fetch_retry_sleep_seconds: env_f64("AA_TOKEN_FETCH_RETRY_SLEEP_SECONDS", 1.0),
             kbs_probe_send_attempts: env_u32("KBS_PROBE_SEND_ATTEMPTS", 5),
             kbs_probe_send_retry_sleep_seconds: env_f64("KBS_PROBE_SEND_RETRY_SLEEP_SECONDS", 5.0),
+            kbs_resource_fetch_deadline_seconds: env_f64(
+                "KBS_RESOURCE_FETCH_DEADLINE_SECONDS",
+                60.0,
+            ),
+            kbs_resource_fetch_retry_sleep_seconds: env_f64(
+                "KBS_RESOURCE_FETCH_RETRY_SLEEP_SECONDS",
+                2.0,
+            ),
             kbs_resource_url: env_or(
                 "KBS_RESOURCE_URL",
                 "http://kbs-service.trustee-operator-system.svc.cluster.local:8080/kbs/v0/resource",
@@ -235,6 +245,9 @@ impl Config {
             aa_token_fetch_retry_sleep_seconds: 1.0,
             kbs_probe_send_attempts: 5,
             kbs_probe_send_retry_sleep_seconds: 0.01,
+            // Bounded for tests: fast sleeps, a fraction-of-a-second window.
+            kbs_resource_fetch_deadline_seconds: 0.5,
+            kbs_resource_fetch_retry_sleep_seconds: 0.01,
             kbs_resource_url:
                 "http://kbs-service.trustee-operator-system.svc.cluster.local:8080/kbs/v0/resource"
                     .into(),

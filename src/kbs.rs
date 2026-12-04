@@ -125,12 +125,76 @@ fn store_resource_error(
     );
 }
 
+/// Per-call-site retry budget for `fetch_kbs_resource` transport failures.
+///
+/// `Bridged` is the owner-seed availability budget: one
+/// `kbs_resource_fetch_deadline_seconds` deadline shared by every fetch of
+/// a single `load_owner_seed_material` call (the encrypted and the sealed
+/// read together), so a mid-roll KBS blip is bridged instead of latching.
+/// `Single` is the status-poll and CDH-passthrough budget: one attempt, no
+/// retry — those paths must not inherit the bridged window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FetchRetryBudget {
+    Bridged,
+    Single,
+}
+
+impl FetchRetryBudget {
+    /// Resolve this budget into the retry deadline for ONE load call. The
+    /// caller resolves once and passes the same deadline to every fetch of
+    /// that load, so the worst case is +deadline per load, not per fetch.
+    ///
+    /// Non-finite knob values (NaN/inf parse from the environment and would
+    /// panic `Duration::from_secs_f64`) fall back to the default: an
+    /// invalid setting must degrade to a bounded window, never crash the
+    /// proxy before it binds its listener.
+    pub fn resolve(self, config: &crate::config::Config) -> Option<tokio::time::Instant> {
+        match self {
+            Self::Bridged => Some(
+                tokio::time::Instant::now()
+                    + std::time::Duration::from_secs_f64(finite_secs_fallback(
+                        config.kbs_resource_fetch_deadline_seconds,
+                        DEFAULT_KBS_RESOURCE_FETCH_DEADLINE_SECONDS,
+                    )),
+            ),
+            Self::Single => None,
+        }
+    }
+}
+
+/// The default fetch window: the issue's documented ~60 s trustee-roll span.
+const DEFAULT_KBS_RESOURCE_FETCH_DEADLINE_SECONDS: f64 = 60.0;
+/// The default inter-attempt sleep.
+const DEFAULT_KBS_RESOURCE_FETCH_RETRY_SLEEP_SECONDS: f64 = 2.0;
+
+/// A non-finite (NaN/±inf) seconds value is invalid input: fall back to the
+/// knob's default instead of panicking `Duration::from_secs_f64`.
+fn finite_secs_fallback(value: f64, fallback: f64) -> f64 {
+    if value.is_finite() {
+        value.max(0.0)
+    } else {
+        fallback
+    }
+}
+
+// Sanity bound only: the deadline governs the loop; this keeps a
+// sleep-0 misconfiguration from hot-looping a single call indefinitely.
+const KBS_RESOURCE_FETCH_MAX_ATTEMPTS: u32 = 64;
+
 /// Fetch a KBS resource by path.
 /// Holds the write lock across the entire fetch (matching Python's RESOURCE_FETCH_LOCK).
 /// Returns Ok((body, content_type, status)) or Err((http_status, error_json)).
+///
+/// `retry_deadline` is the per-call-site budget resolved by
+/// `FetchRetryBudget::resolve` (None = single attempt). Transport-class
+/// failures retry while the deadline is ahead; HTTP statuses are never
+/// retried (the caller owns status semantics). Transport-class failures
+/// (the send error and a reset mid-body) are never written to the failure
+/// cache: a mid-roll blip must not poison the 30 s window.
 pub async fn fetch_kbs_resource(
     state: &crate::AppState,
     cache_key: &str,
+    retry_deadline: Option<tokio::time::Instant>,
 ) -> Result<(Vec<u8>, String, u16), (u16, Value)> {
     let mut cache = state.kbs_resource_cache.write().await;
 
@@ -150,33 +214,71 @@ pub async fn fetch_kbs_resource(
         cache_key
     );
 
-    let result = state
-        .http_client
-        .get(&resource_url)
-        .header("Accept", "application/octet-stream")
-        .timeout(Duration::from_secs(20))
-        .send()
-        .await;
-
-    match result {
-        Ok(resp) => {
-            let upstream_status = resp.status().as_u16();
-            let content_type = resp
-                .headers()
-                .get("content-type")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("application/octet-stream")
-                .to_string();
-
-            if upstream_status != 200 {
-                let error_body = resp.text().await.unwrap_or_default();
+    // Transport failures are the mid-roll KBS window: a trustee roll
+    // restarts KBS and one blip otherwise latches as a permanent fetch
+    // failure (its 30 s failure-cache entry then answers every caller).
+    // Deadline-bound, not attempt-bound: the issue's roll window is ~60 s
+    // and a fixed small attempt count only bridges seconds of churn. HTTP
+    // statuses are never retried here (the caller owns status semantics),
+    // mirroring the probe's gate. The first error's class is kept: the
+    // last attempt's can look transient even when the failure is a
+    // permanent misconfig.
+    let mut transport_first_error: Option<String> = None;
+    let mut attempt: u32 = 0;
+    let response = loop {
+        attempt += 1;
+        let result = state
+            .http_client
+            .get(&resource_url)
+            .header("Accept", "application/octet-stream")
+            .timeout(Duration::from_secs(20))
+            .send()
+            .await;
+        match result {
+            Ok(response) => break response,
+            // Transport-class send error: retry within the budget.
+            Err(e) if !e.is_status() => {
+                if transport_first_error.is_none() {
+                    transport_first_error = Some(e.to_string());
+                }
+                let retry = attempt < KBS_RESOURCE_FETCH_MAX_ATTEMPTS
+                    && retry_deadline
+                        .is_some_and(|deadline| tokio::time::Instant::now() < deadline);
+                if retry {
+                    tokio::time::sleep(Duration::from_secs_f64(finite_secs_fallback(
+                        state.config.kbs_resource_fetch_retry_sleep_seconds,
+                        DEFAULT_KBS_RESOURCE_FETCH_RETRY_SLEEP_SECONDS,
+                    )))
+                    .await;
+                    continue;
+                }
+                let first = transport_first_error.as_deref().unwrap_or("");
                 let error_payload = json!({
-                    "error": "kbs_resource_non_200",
-                    "upstream_status": upstream_status,
-                    "upstream_body": error_body,
+                    "error": "kbs_resource_unreachable",
+                    "detail": format!("attempts={attempt} first=({first}) last=({e})"),
                     "resource_url": resource_url,
                     "timestamp": utc_now(),
                 });
+                // Never cached: transport failures are the blip class the
+                // failure cache exists to NOT amplify — an immediate
+                // re-read re-attempts upstream instead of being served the
+                // stale 502 for 30 s.
+                return Err((502, error_payload));
+            }
+            // A status-carrying send error keeps the existing shape and the
+            // failure cache: it is an upstream answer, not a blip.
+            Err(e) => {
+                let status = e.status().map(|s| s.as_u16());
+                let mut error_payload = json!({
+                    "error": "kbs_resource_http_error",
+                    "detail": e.to_string(),
+                    "resource_url": resource_url,
+                    "timestamp": utc_now(),
+                });
+                if let Some(status) = status {
+                    error_payload["upstream_status"] = json!(status);
+                }
+                error_payload["upstream_body"] = json!(e.to_string());
                 store_resource_error(
                     &mut cache,
                     cache_key,
@@ -185,64 +287,58 @@ pub async fn fetch_kbs_resource(
                 );
                 return Err((502, error_payload));
             }
+        }
+    };
 
-            match resp.bytes().await {
-                Ok(body) => {
-                    let body_vec = body.to_vec();
-                    store_resource_success(
-                        &mut cache,
-                        cache_key,
-                        body_vec.clone(),
-                        content_type.clone(),
-                        200,
-                        state.config.kbs_resource_cache_seconds,
-                    );
-                    Ok((body_vec, content_type, 200))
-                }
-                Err(e) => {
-                    let error_payload = json!({
-                        "error": "kbs_resource_http_error",
-                        "detail": e.to_string(),
-                        "resource_url": resource_url,
-                        "timestamp": utc_now(),
-                    });
-                    store_resource_error(
-                        &mut cache,
-                        cache_key,
-                        error_payload.clone(),
-                        state.config.kbs_resource_failure_cache_seconds,
-                    );
-                    Err((502, error_payload))
-                }
-            }
+    let upstream_status = response.status().as_u16();
+    let content_type = response
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+
+    if upstream_status != 200 {
+        let error_body = response.text().await.unwrap_or_default();
+        let error_payload = json!({
+            "error": "kbs_resource_non_200",
+            "upstream_status": upstream_status,
+            "upstream_body": error_body,
+            "resource_url": resource_url,
+            "timestamp": utc_now(),
+        });
+        store_resource_error(
+            &mut cache,
+            cache_key,
+            error_payload.clone(),
+            state.config.kbs_resource_failure_cache_seconds,
+        );
+        return Err((502, error_payload));
+    }
+
+    match response.bytes().await {
+        Ok(body) => {
+            let body_vec = body.to_vec();
+            store_resource_success(
+                &mut cache,
+                cache_key,
+                body_vec.clone(),
+                content_type.clone(),
+                200,
+                state.config.kbs_resource_cache_seconds,
+            );
+            Ok((body_vec, content_type, 200))
         }
         Err(e) => {
-            // Check if it's an HTTP error (status code available) vs connection error
-            let (error_type, upstream_status, upstream_body) = if e.is_status() {
-                let status = e.status().map(|s| s.as_u16());
-                ("kbs_resource_http_error", status, Some(e.to_string()))
-            } else {
-                ("kbs_resource_unreachable", None, None)
-            };
-
-            let mut error_payload = json!({
-                "error": error_type,
+            let error_payload = json!({
+                "error": "kbs_resource_http_error",
                 "detail": e.to_string(),
                 "resource_url": resource_url,
                 "timestamp": utc_now(),
             });
-            if let Some(status) = upstream_status {
-                error_payload["upstream_status"] = json!(status);
-            }
-            if let Some(body) = upstream_body {
-                error_payload["upstream_body"] = json!(body);
-            }
-            store_resource_error(
-                &mut cache,
-                cache_key,
-                error_payload.clone(),
-                state.config.kbs_resource_failure_cache_seconds,
-            );
+            // A reset mid-body is the same transport blip class as a failed
+            // send: never written to the failure cache (the 30 s window
+            // must not amplify a mid-roll reset).
             Err((502, error_payload))
         }
     }
@@ -934,6 +1030,277 @@ mod tests {
 
         server.abort();
         aa_server.abort();
+    }
+
+    // A raw-TCP KBS stub for fetch transport-failure shapes the axum test
+    // API server cannot produce: connection drops (reset) and then a valid
+    // octet-stream response. The accept counter pins attempt counts without
+    // timing assumptions.
+    async fn read_request_head(sock: &mut tokio::net::TcpStream) -> std::io::Result<String> {
+        use tokio::io::AsyncReadExt;
+        let mut buf = [0_u8; 2048];
+        let mut head = Vec::new();
+        loop {
+            let n = sock.read(&mut buf).await?;
+            if n == 0 {
+                return Ok(String::from_utf8_lossy(&head).to_string());
+            }
+            head.extend_from_slice(&buf[..n]);
+            if head.windows(4).any(|w| w == b"\r\n\r\n") || head.len() > 16384 {
+                return Ok(String::from_utf8_lossy(&head).to_string());
+            }
+        }
+    }
+
+    async fn write_simple_response(
+        sock: &mut tokio::net::TcpStream,
+        status_line: &str,
+        body: &[u8],
+    ) -> std::io::Result<()> {
+        use tokio::io::AsyncWriteExt;
+        let head = format!(
+            "HTTP/1.1 {status_line}\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        sock.write_all(head.as_bytes()).await?;
+        sock.write_all(body).await?;
+        Ok(())
+    }
+
+    type StubHandle = (
+        std::net::SocketAddr,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        tokio::task::JoinHandle<()>,
+    );
+
+    /// Drops every connection: the sustained-transport-outage shape.
+    async fn spawn_drop_stub() -> StubHandle {
+        spawn_drop_then_200_stub(usize::MAX).await
+    }
+
+    /// Drops the first `drops` connections, then serves 200 with a body: the
+    /// mid-roll blip that settles (usize::MAX = never serve).
+    async fn spawn_drop_then_200_stub(drops: usize) -> StubHandle {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind drop-then-serve stub");
+        let addr = listener.local_addr().expect("stub addr");
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        let server = tokio::spawn(async move {
+            let mut served = 0_usize;
+            loop {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                served += 1;
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = read_request_head(&mut sock).await;
+                if served > drops {
+                    let _ = write_simple_response(&mut sock, "200 OK", b"seed-material").await;
+                }
+                drop(sock); // else: reset mid-request
+            }
+        });
+        (addr, hits, server)
+    }
+
+    /// Always answers the given HTTP status: the upstream-answer shape.
+    async fn spawn_status_stub(status: u16, reason: &str) -> StubHandle {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind status stub");
+        let addr = listener.local_addr().expect("stub addr");
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        let status = status.to_string();
+        let reason = reason.to_string();
+        let server = tokio::spawn(async move {
+            loop {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = read_request_head(&mut sock).await;
+                let status_line = format!("{status} {reason}");
+                let _ = write_simple_response(&mut sock, &status_line, b"upstream-body").await;
+                drop(sock);
+            }
+        });
+        (addr, hits, server)
+    }
+
+    fn fetch_test_state(config: crate::config::Config) -> crate::AppState {
+        crate::AppState {
+            ownership: std::sync::Arc::new(crate::ownership::OwnershipGuard::new(
+                "password".to_string(),
+            )),
+            config: std::sync::Arc::new(config),
+            http_client: reqwest::Client::new(),
+            aa_token_cache: std::sync::Arc::new(tokio::sync::RwLock::new(
+                crate::attestation::AaTokenCache::new(),
+            )),
+            kbs_resource_cache: std::sync::Arc::new(tokio::sync::RwLock::new(
+                std::collections::HashMap::new(),
+            )),
+            bootstrap_challenges: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::VecDeque::new(),
+            )),
+            receipt_signer: std::sync::Arc::new(crate::receipts::ReceiptSigner::ephemeral()),
+            tls_leaf_spki_sha256: [0_u8; 32],
+        }
+    }
+
+    #[test]
+    fn fetch_retry_knobs_fall_back_when_non_finite() {
+        // `inf`/NaN parse from the environment; `from_secs_f64` would panic
+        // on them. An invalid setting must degrade to a bounded window,
+        // never crash the proxy (resolve runs before the listener binds).
+        let mut config = crate::config::Config::from_env_for_test();
+        for invalid in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            config.kbs_resource_fetch_deadline_seconds = invalid;
+            let deadline = FetchRetryBudget::Bridged
+                .resolve(&config)
+                .expect("Bridged must always resolve to a deadline");
+            let budget = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_secs_f64();
+            assert!(
+                budget.is_finite() && budget > 0.0 && budget <= 60.0,
+                "a non-finite deadline knob falls back to the bounded default (found {budget})"
+            );
+            assert!(
+                FetchRetryBudget::Single.resolve(&config).is_none(),
+                "Single never resolves a deadline"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_retries_transport_failures_then_succeeds() {
+        use std::sync::atomic::Ordering;
+
+        // A mid-roll KBS that settles: three dropped connections, then the
+        // resource serves. The accept counter proves the attempt count
+        // exactly, no timing assumptions (test defaults: 0.5 s deadline,
+        // 0.01 s sleep — the budget bridges the blip, not the deadline).
+        let (addr, hits, server) = spawn_drop_then_200_stub(3).await;
+        let mut config = crate::config::Config::from_env_for_test();
+        config.aa_token_url = format!("http://{addr}/aa/token");
+        let state = fetch_test_state(config);
+
+        let (body, _content_type, status) = fetch_kbs_resource(
+            &state,
+            "default/o/seed-encrypted",
+            FetchRetryBudget::Bridged.resolve(&state.config),
+        )
+        .await
+        .expect("a settling blip must be bridged within the budget");
+
+        assert_eq!(status, 200);
+        assert_eq!(body, b"seed-material");
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            4,
+            "three transport drops then one successful send"
+        );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fetch_does_not_retry_upstream_statuses() {
+        use std::sync::atomic::Ordering;
+
+        for (status, reason) in [(404_u16, "Not Found"), (400, "Bad Request")] {
+            let (addr, hits, server) = spawn_status_stub(status, reason).await;
+            let mut config = crate::config::Config::from_env_for_test();
+            config.aa_token_url = format!("http://{addr}/aa/token");
+            let state = fetch_test_state(config);
+
+            let error = fetch_kbs_resource(
+                &state,
+                "default/o/seed-encrypted",
+                FetchRetryBudget::Bridged.resolve(&state.config),
+            )
+            .await
+            .expect_err("an upstream answer must surface, not be retried");
+            let payload = &error.1;
+            assert_eq!(payload["error"], "kbs_resource_non_200");
+            assert_eq!(payload["upstream_status"], status);
+            assert_eq!(payload["upstream_body"], "upstream-body");
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1,
+                "upstream statuses are never retried: one upstream hit"
+            );
+
+            // Non-200 answers keep the failure cache (semantic, not
+            // transient): the immediate second call is answered from the
+            // cache with the same payload, still one upstream hit.
+            let cached = fetch_kbs_resource(
+                &state,
+                "default/o/seed-encrypted",
+                FetchRetryBudget::Bridged.resolve(&state.config),
+            )
+            .await
+            .expect_err("the cached non-200 answers the second call");
+            assert_eq!(cached.1["upstream_status"], status);
+            assert_eq!(
+                hits.load(Ordering::SeqCst),
+                1,
+                "the second call must not re-attempt upstream"
+            );
+
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_transport_failure_is_not_failure_cached() {
+        use std::sync::atomic::Ordering;
+
+        // Sustained transport outage: every connection is dropped. The
+        // budget retries within the deadline, then the transport class
+        // surfaces — and is NEVER written to the failure cache: the
+        // immediate second call re-attempts upstream instead of being
+        // served the stale 502 for the 30 s window.
+        let (addr, hits, server) = spawn_drop_stub().await;
+        let mut config = crate::config::Config::from_env_for_test();
+        config.aa_token_url = format!("http://{addr}/aa/token");
+        let state = fetch_test_state(config);
+
+        let retry_deadline = FetchRetryBudget::Bridged.resolve(&state.config);
+        let error = fetch_kbs_resource(&state, "default/o/seed-encrypted", retry_deadline)
+            .await
+            .expect_err("a sustained transport outage must surface");
+        let payload = &error.1;
+        // The class split, pinned on the payload shape: transport class
+        // names the unreachable error, carries no upstream_status, and
+        // keeps the probe's first/last error-class format.
+        assert_eq!(payload["error"], "kbs_resource_unreachable");
+        assert!(
+            payload.get("upstream_status").is_none(),
+            "a transport payload carries no upstream status"
+        );
+        let detail = payload["detail"].as_str().expect("detail string");
+        assert!(
+            detail.starts_with("attempts=")
+                && detail.contains("first=(")
+                && detail.contains("last=("),
+            "first/last error-class format: {detail}"
+        );
+        let after_first = hits.load(Ordering::SeqCst);
+        assert!(
+            after_first >= 2,
+            "transport failures retry within the budget (deadline-bound, not attempt-bound)"
+        );
+
+        let _still_down = fetch_kbs_resource(&state, "default/o/seed-encrypted", retry_deadline)
+            .await
+            .expect_err("still down");
+        assert!(
+            hits.load(Ordering::SeqCst) > after_first,
+            "the second call re-attempted upstream: no failure-cache entry was written"
+        );
+
+        server.abort();
     }
 
     #[tokio::test]
