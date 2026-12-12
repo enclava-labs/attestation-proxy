@@ -31,6 +31,7 @@ use crate::ownership::{
     OwnershipObservation, RecoveryClaim, BOOTSTRAP_CHALLENGE_MAX_ACTIVE, SIGNAL_APP_DATA_SLOT,
     SIGNAL_TLS_DATA_SLOT,
 };
+use crate::quote_pacer::{QuoteKind, QUOTE_WAIT};
 use crate::receipts::SignReceiptRequest;
 use crate::AppState;
 
@@ -46,19 +47,12 @@ pub struct AttestationQuery {
     pub domain: Option<String>,
 }
 
-// One quote runs at a time, so the quote slot is what shapes load. The windows
-// are a ceiling of 10 bundles per second per deployment, near what one serial
-// quote path sustains, so a client that verifies every request is not refused
-// while the slot still has capacity.
+// Quote turns are paced by `QuotePacer` at one start per 100 ms, so these
+// windows are a ceiling near that rate.
 const PROOF_PER_SOURCE_PER_MINUTE: usize = 120;
 const PROOF_GLOBAL_PER_MINUTE: usize = 600;
 const PROOF_CRL_MAX_BYTES: u64 = 120_000;
 const PROOF_RATE_WINDOW: Duration = Duration::from_secs(60);
-/// How long an admitted request waits for the quote slot. A waiter holds no
-/// proof material, and the global window bounds how many can wait.
-const PROOF_QUOTE_WAIT: Duration = Duration::from_secs(5);
-static PROOF_QUOTE_SLOT: LazyLock<tokio::sync::Semaphore> =
-    LazyLock::new(|| tokio::sync::Semaphore::new(1));
 static PROOF_RATE: LazyLock<Mutex<ProofRate>> = LazyLock::new(|| Mutex::new(ProofRate::default()));
 
 #[derive(Default)]
@@ -120,13 +114,6 @@ fn proof_source_identifies_client(source: IpAddr) -> bool {
                 || ip.is_unicast_link_local())
         }
     }
-}
-
-async fn proof_quote_slot(
-    slot: &tokio::sync::Semaphore,
-    wait: Duration,
-) -> Option<tokio::sync::SemaphorePermit<'_>> {
-    tokio::time::timeout(wait, slot.acquire()).await.ok()?.ok()
 }
 
 #[derive(serde::Deserialize)]
@@ -499,12 +486,72 @@ pub async fn proof_preflight() -> Response {
         .into_response()
 }
 
+/// The AA evidence fetch for exactly `report_data`, the raw SNP report, the
+/// report_data check, and the AMD endorsements, as the v1 route runs them.
+pub(crate) async fn proof_quote(
+    state: &AppState,
+    report_data: &[u8; 64],
+) -> Result<(Vec<u8>, Vec<u8>), &'static str> {
+    let encoded = std::str::from_utf8(report_data).expect("report data is hex ASCII");
+    let response = state
+        .http_client
+        .get(format!(
+            "{}?runtime_data={encoded}",
+            state.config.aa_evidence_url
+        ))
+        .header("Accept", "application/json")
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .map_err(|_| "attestation_unavailable")?;
+    if !response.status().is_success()
+        || response
+            .content_length()
+            .is_some_and(|length| length > 65_536)
+    {
+        return Err("attestation_unavailable");
+    }
+    let evidence_bytes = crate::proof::response_bytes_limited(response, 65_536)
+        .await
+        .map_err(|_| "attestation_unavailable")?;
+    let evidence: Value =
+        serde_json::from_slice(&evidence_bytes).map_err(|_| "attestation_evidence_invalid")?;
+    let product = std::env::var("AMD_KDS_PRODUCT").unwrap_or_else(|_| "Genoa".into());
+    let report = crate::proof::raw_snp_report(&evidence, &product)
+        .map_err(|_| "attestation_evidence_invalid")?;
+    if report.get(0x50..0x90) != Some(report_data.as_slice()) {
+        return Err("attestation_evidence_invalid");
+    }
+    let kds_base_url = std::env::var("AMD_KDS_BASE_URL")
+        .unwrap_or_else(|_| "https://kdsintf.amd.com/vcek/v1".into());
+    let crl_max_bytes = proof_crl_max_bytes(std::env::var("AMD_KDS_CRL_MAX_BYTES").ok().as_deref());
+    let endorsements = crate::proof::amd_endorsements(
+        &state.http_client,
+        &report,
+        &product,
+        &kds_base_url,
+        crl_max_bytes,
+    )
+    .await
+    .map_err(|_| {
+        eprintln!(
+            "{{\"event\":\"amd_endorsements_unavailable\",\"product\":{}}}",
+            serde_json::to_string(&product).unwrap_or_else(|_| "\"invalid\"".into())
+        );
+        "amd_endorsements_unavailable"
+    })?;
+    Ok((report, endorsements))
+}
+
 pub async fn proof_bundle(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
     RawQuery(raw_query): RawQuery,
 ) -> Response {
+    if crate::proof_v2::accepts_v2(&headers) {
+        return crate::proof_v2::proof_bundle_v2(state, headers, raw_query).await;
+    }
     let nonce = match proof_nonce(raw_query.as_deref()) {
         Ok(nonce) => nonce,
         Err(_) => return proof_json_response(400, "nonce_invalid"),
@@ -522,10 +569,10 @@ pub async fn proof_bundle(
         return proof_rate_limited_response(wait);
     }
     // Taken before the proof material is read, so queued requests stay small.
-    // No Retry-After on quote_busy: the slot frees when the in-flight quote
+    // No Retry-After on quote_busy: the turn frees when the in-flight quote
     // finishes, which is not known in advance, and this request has already
     // waited.
-    let Some(quote_slot) = proof_quote_slot(&PROOF_QUOTE_SLOT, PROOF_QUOTE_WAIT).await else {
+    let Some(quote_turn) = state.proof.pacer.turn(QuoteKind::ProofV1, QUOTE_WAIT).await else {
         return proof_json_response(429, "quote_busy");
     };
 
@@ -587,55 +634,7 @@ pub async fn proof_bundle(
         &state.receipt_signer.public_key_sha256(),
     );
     let result = tokio::time::timeout(Duration::from_secs(20), async {
-        let encoded = std::str::from_utf8(&report_data).expect("report data is hex ASCII");
-        let response = state
-            .http_client
-            .get(format!(
-                "{}?runtime_data={encoded}",
-                state.config.aa_evidence_url
-            ))
-            .header("Accept", "application/json")
-            .timeout(Duration::from_secs(15))
-            .send()
-            .await
-            .map_err(|_| "attestation_unavailable")?;
-        if !response.status().is_success()
-            || response
-                .content_length()
-                .is_some_and(|length| length > 65_536)
-        {
-            return Err("attestation_unavailable");
-        }
-        let evidence_bytes = crate::proof::response_bytes_limited(response, 65_536)
-            .await
-            .map_err(|_| "attestation_unavailable")?;
-        let evidence: Value =
-            serde_json::from_slice(&evidence_bytes).map_err(|_| "attestation_evidence_invalid")?;
-        let product = std::env::var("AMD_KDS_PRODUCT").unwrap_or_else(|_| "Genoa".into());
-        let report = crate::proof::raw_snp_report(&evidence, &product)
-            .map_err(|_| "attestation_evidence_invalid")?;
-        if report.get(0x50..0x90) != Some(report_data.as_slice()) {
-            return Err("attestation_evidence_invalid");
-        }
-        let kds_base_url = std::env::var("AMD_KDS_BASE_URL")
-            .unwrap_or_else(|_| "https://kdsintf.amd.com/vcek/v1".into());
-        let crl_max_bytes =
-            proof_crl_max_bytes(std::env::var("AMD_KDS_CRL_MAX_BYTES").ok().as_deref());
-        let endorsements = crate::proof::amd_endorsements(
-            &state.http_client,
-            &report,
-            &product,
-            &kds_base_url,
-            crl_max_bytes,
-        )
-        .await
-        .map_err(|_| {
-            eprintln!(
-                "{{\"event\":\"amd_endorsements_unavailable\",\"product\":{}}}",
-                serde_json::to_string(&product).unwrap_or_else(|_| "\"invalid\"".into())
-            );
-            "amd_endorsements_unavailable"
-        })?;
+        let (report, endorsements) = proof_quote(&state, &report_data).await?;
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| "clock_invalid")?
@@ -653,7 +652,7 @@ pub async fn proof_bundle(
         .map_err(|_| "proof_bundle_invalid")
     })
     .await;
-    drop(quote_slot);
+    drop(quote_turn);
 
     match result {
         Ok(Ok(bundle)) => HttpResponse::builder()
@@ -1845,6 +1844,23 @@ pub async fn attestation(
         &leaf_spki_sha256,
         &receipt_pubkey_sha256,
     );
+
+    let Some(quote_turn) = state
+        .proof
+        .pacer
+        .turn(QuoteKind::Attestation, QUOTE_WAIT)
+        .await
+    else {
+        return json_response(
+            429,
+            &json!({
+                "error": "quote_busy",
+                "detail": "The quote turn did not come within the wait window.",
+                "nonce": nonce,
+                "timestamp": utc_now(),
+            }),
+        );
+    };
     // Fetch evidence from AA agent
     let encoded_runtime_data = std::str::from_utf8(&report_data)
         .expect("report data is hex ASCII")
@@ -1930,6 +1946,7 @@ pub async fn attestation(
             );
         }
     };
+    drop(quote_turn);
 
     // Parse evidence as JSON (if valid)
     let evidence_json: Option<Value> = std::str::from_utf8(&raw_bytes)
@@ -4153,20 +4170,6 @@ mod tests {
             }
             assert_eq!(rate.allow(gateway, now), Err(PROOF_RATE_WINDOW));
         }
-    }
-
-    #[tokio::test]
-    async fn proof_quote_slot_waits_for_the_in_flight_quote() {
-        let slot = tokio::sync::Semaphore::new(1);
-        let in_flight = slot.acquire().await.unwrap();
-        assert!(proof_quote_slot(&slot, Duration::from_millis(10))
-            .await
-            .is_none());
-        let (queued, ()) = tokio::join!(proof_quote_slot(&slot, Duration::from_secs(5)), async {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-            drop(in_flight);
-        });
-        assert!(queued.is_some());
     }
 
     #[test]
@@ -12035,5 +12038,117 @@ mod tests {
                 "tcb_info": {"url": null, "fetch_by_client": true},
             })
         );
+    }
+
+    #[tokio::test]
+    async fn proof_bundle_v1_requests_are_paced_by_quote_interval() {
+        let fixture = crate::proof_test_support::ProofFixture::new().await;
+        let state = fixture.state();
+        let nonce = [0x11; 32];
+        let nonce_b64 = URL_SAFE_NO_PAD.encode(nonce);
+        let request = |nonce_b64: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::HOST, HeaderValue::from_static("app.example"));
+            proof_bundle(
+                State(state.clone()),
+                ConnectInfo("127.0.0.1:44000".parse::<SocketAddr>().unwrap()),
+                headers,
+                RawQuery(Some(format!("nonce={nonce_b64}"))),
+            )
+        };
+
+        let first = request(&nonce_b64).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let second = request(&nonce_b64).await;
+        assert_eq!(second.status(), StatusCode::OK);
+
+        let calls = fixture.evidence_calls();
+        assert_eq!(calls.len(), 2);
+        // Stub hits trail turn starts by a few ms of local work; the floor
+        // still sits far above the unpaced gap.
+        assert!(
+            calls[1].1 - calls[0].1
+                >= crate::quote_pacer::QUOTE_INTERVAL - Duration::from_millis(20)
+        );
+    }
+
+    #[tokio::test]
+    async fn proof_bundle_v1_waits_for_a_held_quote_turn() {
+        let fixture = crate::proof_test_support::ProofFixture::new().await;
+        let state = fixture.state();
+        let nonce = [0x11; 32];
+        let nonce_b64 = URL_SAFE_NO_PAD.encode(nonce);
+        let turn = state
+            .proof
+            .pacer
+            .turn(QuoteKind::Batch, QUOTE_WAIT)
+            .await
+            .expect("quote turn");
+        let call_offset = fixture.evidence_calls().len();
+
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("app.example"));
+        let mut pending = tokio::spawn(proof_bundle(
+            State(state.clone()),
+            ConnectInfo("127.0.0.1:44000".parse::<SocketAddr>().unwrap()),
+            headers,
+            RawQuery(Some(format!("nonce={nonce_b64}"))),
+        ));
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut pending).await;
+        assert!(
+            early.is_err(),
+            "request reached the quote while a turn was held"
+        );
+        assert_eq!(fixture.evidence_calls().len(), call_offset);
+
+        drop(turn);
+        let response = tokio::time::timeout(Duration::from_secs(10), pending)
+            .await
+            .expect("request timed out after the turn was dropped")
+            .expect("request task panicked");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(fixture.evidence_calls().len(), call_offset + 1);
+    }
+
+    #[tokio::test]
+    async fn attestation_waits_for_a_held_quote_turn() {
+        let signal_dir = test_signal_dir("attestation-quote-turn");
+        let api_server = spawn_test_api_server(
+            owner_escrow_secret_json(None, None),
+            json!({}),
+            HashMap::new(),
+        )
+        .await;
+        let state = build_state_with_mode(&signal_dir.path, "level1", api_server.base_url(), None);
+        let turn = state
+            .proof
+            .pacer
+            .turn(QuoteKind::Batch, QUOTE_WAIT)
+            .await
+            .expect("quote turn");
+        let nonce = [0x31; 32];
+        let leaf_spki_sha256 = [0x42; 32];
+
+        let mut pending = tokio::spawn(attestation(
+            State(state.clone()),
+            Query(AttestationQuery {
+                nonce: Some(BASE64_STANDARD.encode(nonce)),
+                runtime_data: None,
+                leaf_spki_sha256: Some(test_hex_lower(&leaf_spki_sha256)),
+                domain: Some("app.example.com".to_string()),
+            }),
+        ));
+        let early = tokio::time::timeout(Duration::from_millis(300), &mut pending).await;
+        assert!(
+            early.is_err(),
+            "attestation reached the quote while a turn was held"
+        );
+
+        drop(turn);
+        let response = tokio::time::timeout(Duration::from_secs(10), pending)
+            .await
+            .expect("request timed out after the turn was dropped")
+            .expect("request task panicked");
+        assert_eq!(response.status(), StatusCode::OK);
     }
 }

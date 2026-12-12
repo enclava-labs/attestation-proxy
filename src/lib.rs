@@ -12,6 +12,7 @@ pub mod proof;
 pub mod proof_material;
 #[cfg(test)]
 pub(crate) mod proof_test_support;
+pub mod proof_v2;
 pub mod quote_pacer;
 pub mod receipts;
 pub mod sev;
@@ -33,6 +34,7 @@ pub struct ProofState {
     pub pacer: quote_pacer::QuotePacer,
     pub material: proof_material::MaterialStore,
     pub inputs: proof_material::ProofInputsCache,
+    pub batches: proof_v2::Batches,
 }
 
 #[derive(Clone)]

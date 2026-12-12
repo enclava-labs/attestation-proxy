@@ -17,6 +17,7 @@ replaced; mnemonic recovery (`POST /recover`) is the owner's way back.
 - `GET /v1/attestation?nonce=<base64-32B>&domain=<host>&leaf_spki_sha256=<hex-or-base64-32B>`
 - `GET /v1/attestation/info`
 - `GET /.well-known/confidential/proof-bundle?nonce=<base64url-32B>`
+- `GET /.well-known/confidential/proof-material/<sha256-hex>`
 - `GET /cdh/resource/<path>`
 - `POST /unlock`
 - `POST /change-password`
@@ -114,6 +115,10 @@ from the ingress request, requires that host in the mounted signed deployment
 descriptor, reads the public ingress leaf certificate internally, and never
 accepts caller-supplied policy, domain, SPKI, or runtime data.
 
+The route answers the v2 bundle when the request's `Accept` header lists
+`application/vnd.enclava.proof-bundle.v2` (q-values are not read), and
+answers v1 — byte-identically to before — otherwise.
+
 Static evidence is read from
 `PROOF_MATERIAL_PATH` (default
 `/etc/enclava-verification/verification-material.ce`) and the current public
@@ -124,17 +129,41 @@ TLS certificate from `PROOF_TLS_CERT_PATH` (default
 raised beyond the proof bundle's public endorsement limit. Failed endorsement
 fetches emit an `amd_endorsements_unavailable` JSON event for log-based alerts.
 
-The v1 abuse-control defaults are 120 requests per source per minute, 600 total
-requests per minute, one quote in flight, and a 20-second end-to-end generation
-timeout. A request over either window receives `429 {"error":"rate_limited"}`
-before attestation generation begins, with `Retry-After` set to the seconds
-until that window has room again. An admitted request waits up to 5 seconds for
-the quote slot; if the slot is still held it receives
-`429 {"error":"quote_busy"}` without `Retry-After` and may retry at once.
+The v2 response is about 2 KB: it carries the quote, the caller's
+inclusion proof (`nonce_tree_size`, `nonce_leaf_index`,
+`nonce_inclusion_path`), and three SHA-256 digests
+(`tls_leaf_sha256`, `amd_endorsements_sha256`, `static_material_sha256`)
+instead of the material itself. Requests that arrive while the proxy
+waits for its next quote turn share one quote whose report data binds the
+RFC 6962 root over their challenges, up to 16,384 per quote. The full
+field table lives in cap `docs/verification/contracts-v2.md`.
 
-Each bundle carries a fresh quote for the caller's nonce and quotes are
-generated one at a time, so sustained throughput is one bundle per quote
-latency whatever the windows allow.
+The material route returns a named blob as `application/octet-stream`
+with `Cache-Control: public, max-age=31536000, immutable` and
+credential-free CORS, or `404`. The proxy keeps serving the last two
+digests of each kind, so a response issued just before a certificate
+renewal or CRL refresh can still be completed. It is reachable while the
+instance is locked, like the proof-bundle route.
+
+Quote pacing is shared by every route that produces a quote (v2 batches,
+v1 bundles, `GET /v1/attestation`): at most one quote in flight and at
+most one quote start per 100 ms per proxy; a request that arrives when
+the proxy has been idle that long starts at once. Under load turns
+alternate between the v2 batch and one single-quote request, and among
+single-quote requests the attestation route goes before v1 bundles. A
+request whose turn does not come within 5 seconds receives
+`429 {"error":"quote_busy"}` without `Retry-After`.
+
+The v1 windows stay: 120 requests per source per minute and 600 total
+per minute, refused with `429 {"error":"rate_limited"}` and
+`Retry-After` set to the seconds until the window has room; sustained
+v1 throughput is therefore at most 10 bundles per second.
+
+v2 has no per-source or per-minute window: a full batch answers
+`429 {"error":"batch_full"}` with `Retry-After: 1`. One quote serves the
+whole batch, so v2 throughput does not depend on quote rate.
+
+The 20-second end-to-end generation timeout is unchanged.
 
 The deployment topology terminates public TLS in Caddy in the same pod and
 forwards the request to this listener over loopback. Only loopback peers are

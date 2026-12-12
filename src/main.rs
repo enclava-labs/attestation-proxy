@@ -264,6 +264,10 @@ fn app_router(state: AppState, expose_config_routes: bool) -> Router {
             "/.well-known/confidential/proof-bundle",
             get(handlers::proof_bundle).options(handlers::proof_preflight),
         )
+        .route(
+            "/.well-known/confidential/proof-material/{digest}",
+            get(attestation_proxy::proof_material::proof_material),
+        )
         .route("/cdh/resource/{*path}", get(handlers::cdh_resource))
         .route("/unlock", post(handlers::unlock))
         .route("/.well-known/confidential/unlock", post(handlers::unlock))
