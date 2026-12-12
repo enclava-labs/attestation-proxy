@@ -73,6 +73,7 @@ async fn main() {
         bootstrap_challenges: Arc::new(Mutex::new(VecDeque::new())),
         receipt_signer: Arc::new(ReceiptSigner::ephemeral()),
         tls_leaf_spki_sha256: tls_material.spki_sha256,
+        proof: Default::default(),
     };
 
     handlers::initialize_ownership_state(&state).await;
@@ -415,6 +416,7 @@ mod main {
                 bootstrap_challenges: Arc::new(Mutex::new(VecDeque::new())),
                 receipt_signer: Arc::new(ReceiptSigner::ephemeral()),
                 tls_leaf_spki_sha256: [0x42; 32],
+                proof: Default::default(),
             };
             state.ownership.set_unlocked();
             state

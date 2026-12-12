@@ -916,6 +916,7 @@ mod tests {
             ),
             receipt_signer: Arc::new(crate::receipts::ReceiptSigner::ephemeral()),
             tls_leaf_spki_sha256: [0u8; 32],
+            proof: Default::default(),
         };
 
         // Verify entry exists before eviction
@@ -1013,6 +1014,7 @@ mod tests {
             )),
             receipt_signer: std::sync::Arc::new(crate::receipts::ReceiptSigner::ephemeral()),
             tls_leaf_spki_sha256: [0_u8; 32],
+            proof: Default::default(),
         };
 
         let err = probe_direct_kbs_resource_status(&state, "default/o/seed-encrypted")
@@ -1144,6 +1146,7 @@ mod tests {
             )),
             receipt_signer: std::sync::Arc::new(crate::receipts::ReceiptSigner::ephemeral()),
             tls_leaf_spki_sha256: [0_u8; 32],
+            proof: Default::default(),
         }
     }
 
@@ -1372,6 +1375,7 @@ mod tests {
             )),
             receipt_signer: std::sync::Arc::new(crate::receipts::ReceiptSigner::ephemeral()),
             tls_leaf_spki_sha256: [0_u8; 32],
+            proof: Default::default(),
         };
 
         // Prime the cache with the (now stale) token.
@@ -1481,6 +1485,7 @@ mod tests {
             )),
             receipt_signer: std::sync::Arc::new(crate::receipts::ReceiptSigner::ephemeral()),
             tls_leaf_spki_sha256: [0_u8; 32],
+            proof: Default::default(),
         };
 
         // Prime the cache with the (now stale) token, then re-mint what the
@@ -1571,6 +1576,7 @@ mod tests {
             )),
             receipt_signer: std::sync::Arc::new(crate::receipts::ReceiptSigner::ephemeral()),
             tls_leaf_spki_sha256: [0_u8; 32],
+            proof: Default::default(),
         };
 
         put_kbs_workload_resource(
@@ -1643,6 +1649,7 @@ mod tests {
             )),
             receipt_signer: std::sync::Arc::new(crate::receipts::ReceiptSigner::ephemeral()),
             tls_leaf_spki_sha256: [0_u8; 32],
+            proof: Default::default(),
         };
 
         let status = probe_direct_kbs_resource_status_with_session_refresh(

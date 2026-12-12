@@ -6,8 +6,13 @@ pub mod generation_fence;
 pub mod handlers;
 pub mod jwt;
 pub mod kbs;
+pub mod nonce_tree;
 pub mod ownership;
 pub mod proof;
+pub mod proof_material;
+#[cfg(test)]
+pub(crate) mod proof_test_support;
+pub mod quote_pacer;
 pub mod receipts;
 pub mod sev;
 
@@ -22,6 +27,14 @@ use kbs::KbsCacheEntry;
 use ownership::{BootstrapChallenge, OwnershipGuard};
 use receipts::ReceiptSigner;
 
+/// Quote pacing and proof bundle v2 state shared by both listeners.
+#[derive(Default)]
+pub struct ProofState {
+    pub pacer: quote_pacer::QuotePacer,
+    pub material: proof_material::MaterialStore,
+    pub inputs: proof_material::ProofInputsCache,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub config: Arc<Config>,
@@ -32,4 +45,5 @@ pub struct AppState {
     pub bootstrap_challenges: Arc<Mutex<VecDeque<BootstrapChallenge>>>,
     pub receipt_signer: Arc<ReceiptSigner>,
     pub tls_leaf_spki_sha256: [u8; 32],
+    pub proof: Arc<ProofState>,
 }

@@ -265,7 +265,7 @@ fn validate_attestation_domain(value: &str) -> Result<String, String> {
     }
 }
 
-fn tee_tls_transcript_hash(
+pub(crate) fn tee_tls_transcript_hash(
     domain: &str,
     nonce: &[u8; 32],
     leaf_spki_sha256: &[u8; 32],
@@ -406,7 +406,7 @@ fn bytes_response(status: u16, body: Vec<u8>, content_type: &str) -> Response {
         .into_response()
 }
 
-fn proof_json_response(status: u16, error: &str) -> Response {
+pub(crate) fn proof_json_response(status: u16, error: &str) -> Response {
     let body = serde_json::to_vec(&json!({"error": error})).unwrap_or_default();
     HttpResponse::builder()
         .status(status)
@@ -454,7 +454,7 @@ fn proof_crl_max_bytes(raw: Option<&str>) -> u64 {
         .min(PROOF_CRL_MAX_BYTES)
 }
 
-fn proof_origin(headers: &HeaderMap) -> Result<(String, String), &'static str> {
+pub(crate) fn proof_origin(headers: &HeaderMap) -> Result<(String, String), &'static str> {
     let host = headers
         .get(header::HOST)
         .and_then(|value| value.to_str().ok())
@@ -470,7 +470,7 @@ fn proof_origin(headers: &HeaderMap) -> Result<(String, String), &'static str> {
     Ok((host, origin))
 }
 
-fn proof_nonce(raw_query: Option<&str>) -> Result<[u8; 32], ()> {
+pub(crate) fn proof_nonce(raw_query: Option<&str>) -> Result<[u8; 32], ()> {
     let mut values = raw_query
         .unwrap_or_default()
         .split('&')
@@ -9293,6 +9293,7 @@ mod tests {
             bootstrap_challenges: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             receipt_signer: Arc::new(crate::receipts::ReceiptSigner::ephemeral()),
             tls_leaf_spki_sha256: [0x42; 32],
+            proof: Default::default(),
         }
     }
 
@@ -9332,6 +9333,7 @@ mod tests {
             bootstrap_challenges: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             receipt_signer: Arc::new(crate::receipts::ReceiptSigner::ephemeral()),
             tls_leaf_spki_sha256: [0x42; 32],
+            proof: Default::default(),
         }
     }
 
@@ -10154,6 +10156,7 @@ mod tests {
             bootstrap_challenges: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             receipt_signer: Arc::new(crate::receipts::ReceiptSigner::ephemeral()),
             tls_leaf_spki_sha256: [0x42; 32],
+            proof: Default::default(),
         };
         // Unlock so ownership gate does not interfere
         state.ownership.set_unlocked();
@@ -10397,6 +10400,7 @@ mod tests {
             bootstrap_challenges: Arc::new(Mutex::new(std::collections::VecDeque::new())),
             receipt_signer: Arc::new(crate::receipts::ReceiptSigner::ephemeral()),
             tls_leaf_spki_sha256: [0x42; 32],
+            proof: Default::default(),
         };
 
         // Status should include config_ready = false (no sentinel yet)
@@ -11599,5 +11603,437 @@ mod tests {
                 "unexpected key {key}"
             );
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Proof bundle v1 characterization pins (proof bundle v2 contract)
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn proof_v1_transcript_report_data_and_bundle_pins() {
+        let domain = "app.example.com";
+        let nonce = [0x31; 32];
+        let leaf_spki_sha256 = [0x42; 32];
+        let receipt_pubkey_sha256 = [0x33; 32];
+
+        assert_eq!(
+            hex_lower(&tee_tls_transcript_hash(domain, &nonce, &leaf_spki_sha256)),
+            "4056240765c3c23bfa0808a14544d724a7046c68e48220cfa86528828d0cb194"
+        );
+        let report_data =
+            build_report_data(domain, &nonce, &leaf_spki_sha256, &receipt_pubkey_sha256);
+        assert_eq!(
+            std::str::from_utf8(&report_data).unwrap(),
+            "fe4932806033c4172b192435c7670ff466e73bf90f022f9e828ee5b44f0400b9"
+        );
+
+        let static_material = crate::receipts::ce_v1_bytes(
+            &crate::proof::STATIC_FIELDS.map(|(label, _)| (label, b"x".as_slice())),
+        );
+        let bundle = crate::proof::build_bundle(crate::proof::BundleInput {
+            target_origin: "https://app.example",
+            nonce: &[7; 32],
+            created_at_unix_seconds: 1,
+            snp_report: &[0; 1_184],
+            tls_leaf_der: b"cert",
+            receipt_public_key: &[9; 32],
+            amd_endorsements: b"endorsements",
+            static_material: &static_material,
+        })
+        .unwrap();
+        assert_eq!(bundle.len(), 1_627);
+        assert_eq!(
+            hex_lower(&sha2::Sha256::digest(&bundle)),
+            "89ba676b5eb7eddd5fac04758e8df28975aa01647e4ddb4847c6541fa10ec6dd"
+        );
+        assert_eq!(
+            crate::proof::MEDIA_TYPE,
+            "application/vnd.enclava.proof-bundle.v1"
+        );
+    }
+
+    async fn assert_proof_bundle_v1_golden(
+        fixture: &crate::proof_test_support::ProofFixture,
+        accept: Option<&str>,
+    ) {
+        let state = fixture.state();
+        let nonce = [0x11; 32];
+        let nonce_b64 = URL_SAFE_NO_PAD.encode(nonce);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("app.example"));
+        if let Some(accept) = accept {
+            headers.insert(header::ACCEPT, HeaderValue::from_str(accept).unwrap());
+        }
+        let call_offset = fixture.evidence_calls().len();
+
+        let response = proof_bundle(
+            State(state.clone()),
+            ConnectInfo("127.0.0.1:44000".parse::<SocketAddr>().unwrap()),
+            headers,
+            RawQuery(Some(format!("nonce={nonce_b64}"))),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some(crate::proof::MEDIA_TYPE)
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|value| value.to_str().ok()),
+            Some("*")
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read bundle body");
+
+        let records = crate::proof_test_support::decode_ce_v1(&body).expect("bundle decodes");
+        assert_eq!(records.len(), 14);
+        let labels: Vec<&str> = records.iter().map(|(label, _)| label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "purpose",
+                "schema_version",
+                "target_origin",
+                "challenge_nonce",
+                "created_at_unix_seconds",
+                "snp_report",
+                "tls_leaf_der",
+                "proxy_receipt_public_key",
+                "amd_endorsements",
+                "cc_init_data_toml",
+                "workload_artifacts_json",
+                "trustee_policy_json",
+                "sigstore_material",
+                "provenance_oci_material",
+            ]
+        );
+        let values: Vec<&[u8]> = records.iter().map(|(_, value)| value.as_slice()).collect();
+        assert_eq!(values[0], b"enclava-proof-bundle");
+        assert_eq!(values[1], b"1");
+        assert_eq!(values[2], b"https://app.example");
+        assert_eq!(values[3], &nonce);
+        let created_at: u64 = std::str::from_utf8(values[4])
+            .unwrap()
+            .parse()
+            .expect("created_at is decimal");
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert!(
+            created_at.abs_diff(now) <= 60,
+            "created_at {created_at} too far from now {now}"
+        );
+
+        let snp_report = values[5];
+        assert_eq!(snp_report.len(), 1_184);
+        let receipt_public_key = state.receipt_signer.verifying_key().to_bytes();
+        let expected_report_data = build_report_data(
+            "app.example",
+            &nonce,
+            &fixture.leaf_spki_sha256(),
+            &state.receipt_signer.public_key_sha256(),
+        );
+        assert_eq!(&snp_report[0x50..0x90], expected_report_data.as_slice());
+        let leaf_der = fixture.leaf_der();
+        assert_eq!(values[6], leaf_der.as_slice());
+        assert_eq!(values[7], receipt_public_key.as_slice());
+
+        let (ask_der, ark_der, vcek_der, crl_der) = fixture.kds_blobs();
+        let expected_endorsements = crate::receipts::ce_v1_bytes(&[
+            ("purpose", b"enclava-amd-endorsements".as_slice()),
+            ("schema_version", b"1".as_slice()),
+            ("product", b"Genoa".as_slice()),
+            ("ark_der", ark_der.as_slice()),
+            ("ask_der", ask_der.as_slice()),
+            ("vcek_der", vcek_der.as_slice()),
+            ("crl_der", crl_der.as_slice()),
+        ]);
+        assert_eq!(values[8], expected_endorsements.as_slice());
+
+        let static_records = crate::proof_test_support::decode_ce_v1(fixture.material_bytes())
+            .expect("material decodes");
+        assert_eq!(static_records.len(), 5);
+        for (tail, (label, value)) in records[9..].iter().zip(static_records.iter()) {
+            assert_eq!(tail.0, *label);
+            assert_eq!(tail.1, *value);
+        }
+        assert!(body.ends_with(fixture.material_bytes()));
+
+        let calls = fixture.evidence_calls();
+        assert_eq!(calls.len(), call_offset + 1);
+        assert_eq!(
+            calls[call_offset].0,
+            std::str::from_utf8(&expected_report_data).unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn proof_bundle_route_v1_golden_for_accept_variants() {
+        let fixture = crate::proof_test_support::ProofFixture::new().await;
+        for accept in [None, Some(crate::proof::MEDIA_TYPE), Some("*/*")] {
+            assert_proof_bundle_v1_golden(&fixture, accept).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn proof_bundle_route_v1_rejects_mismatched_report_data() {
+        let fixture = crate::proof_test_support::ProofFixture::new().await;
+        fixture.set_report_data_override(vec![0xab; 64]);
+        let state = fixture.state();
+        let nonce = [0x11; 32];
+        let nonce_b64 = URL_SAFE_NO_PAD.encode(nonce);
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, HeaderValue::from_static("app.example"));
+        let call_offset = fixture.evidence_calls().len();
+
+        let response = proof_bundle(
+            State(state),
+            ConnectInfo("127.0.0.1:44000".parse::<SocketAddr>().unwrap()),
+            headers,
+            RawQuery(Some(format!("nonce={nonce_b64}"))),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            read_json(response).await,
+            json!({"error": "attestation_evidence_invalid"})
+        );
+        assert_eq!(fixture.evidence_calls().len(), call_offset + 1);
+
+        fixture.clear_report_data_override();
+        let response = proof_bundle(
+            State(fixture.state()),
+            ConnectInfo("127.0.0.1:44000".parse::<SocketAddr>().unwrap()),
+            {
+                let mut headers = HeaderMap::new();
+                headers.insert(header::HOST, HeaderValue::from_static("app.example"));
+                headers
+            },
+            RawQuery(Some(format!("nonce={nonce_b64}"))),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn proof_fixture_rotates_tls_certificate() {
+        let fixture = crate::proof_test_support::ProofFixture::new().await;
+        assert!(fixture.material_path().exists());
+        assert!(fixture.tls_cert_path().exists());
+        let before_der = fixture.leaf_der();
+        let before_spki = fixture.leaf_spki_sha256();
+        let rotated = fixture.rotate_tls_certificate();
+        assert_ne!(rotated, before_der);
+        assert_eq!(fixture.leaf_der(), rotated);
+        assert_ne!(fixture.leaf_spki_sha256(), before_spki);
+    }
+
+    #[tokio::test]
+    async fn proof_fixture_exports_proof_environment() {
+        let fixture = crate::proof_test_support::ProofFixture::new().await;
+        assert_eq!(
+            Path::new(&std::env::var("PROOF_MATERIAL_PATH").unwrap()),
+            fixture.material_path()
+        );
+        assert_eq!(
+            Path::new(&std::env::var("PROOF_TLS_CERT_PATH").unwrap()),
+            fixture.tls_cert_path()
+        );
+        assert_eq!(
+            fixture.kds_base_url(),
+            format!("{}/kds/vcek/v1", fixture.base_url())
+        );
+        assert_eq!(
+            std::env::var("AMD_KDS_BASE_URL").unwrap(),
+            fixture.kds_base_url()
+        );
+        assert!(std::env::var("AMD_KDS_PRODUCT").is_err());
+        assert!(std::env::var("AMD_KDS_CRL_MAX_BYTES").is_err());
+    }
+
+    #[tokio::test]
+    async fn attestation_route_v1_response_golden() {
+        let signal_dir = test_signal_dir("attestation-route-golden");
+        let api_server = spawn_test_api_server(
+            owner_escrow_secret_json(None, None),
+            json!({}),
+            HashMap::new(),
+        )
+        .await;
+        let state = build_state_with_mode(&signal_dir.path, "level1", api_server.base_url(), None);
+        let nonce = [0x31; 32];
+        let leaf_spki_sha256 = [0x42; 32];
+        let domain = "app.example.com";
+
+        let response = attestation(
+            State(state.clone()),
+            Query(AttestationQuery {
+                nonce: Some(BASE64_STANDARD.encode(nonce)),
+                runtime_data: None,
+                leaf_spki_sha256: Some(test_hex_lower(&leaf_spki_sha256)),
+                domain: Some(domain.to_string()),
+            }),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = read_json(response).await;
+        let keys: BTreeSet<&str> = body
+            .as_object()
+            .expect("response object")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "attestation_type",
+                "claims",
+                "claims_meta",
+                "endorsements",
+                "evidence",
+                "identity",
+                "nonce",
+                "policy",
+                "runtime_class",
+                "runtime_data_binding",
+                "server_verification",
+                "timestamp",
+                "version",
+            ]
+            .into_iter()
+            .collect::<BTreeSet<_>>()
+        );
+
+        assert_eq!(body["version"], json!("1"));
+        assert_eq!(body["attestation_type"], json!("coco-sev-snp"));
+        assert_eq!(body["runtime_class"], json!("kata-qemu-snp"));
+        assert_eq!(body["nonce"], json!(BASE64_STANDARD.encode(nonce)));
+        assert!(body["timestamp"].is_string());
+        let receipt_pubkey_sha256 = state.receipt_signer.public_key_sha256();
+        assert_eq!(
+            body["runtime_data_binding"],
+            json!({
+                "scheme": "enclava-report-data-v1",
+                "domain": domain,
+                "leaf_spki_sha256": test_hex_lower(&leaf_spki_sha256),
+                "receipt_pubkey_sha256": test_hex_lower(&receipt_pubkey_sha256),
+            })
+        );
+
+        let captured = api_server.aa_evidence_runtime_data();
+        assert_eq!(captured.len(), 1, "expected one AA evidence request");
+        let expected_report_data =
+            build_report_data(domain, &nonce, &leaf_spki_sha256, &receipt_pubkey_sha256);
+        let expected_runtime_data = std::str::from_utf8(&expected_report_data).unwrap();
+        assert_eq!(captured[0], expected_runtime_data);
+        let stub_evidence = json!({
+            "ear.veraison.annotated-evidence": {"runtime_data": expected_runtime_data}
+        });
+        let stub_bytes = serde_json::to_vec(&stub_evidence).expect("stub evidence bytes");
+        assert_eq!(
+            body["evidence"],
+            json!({
+                "format": "coco-attestation-report",
+                "payload_b64": BASE64_STANDARD.encode(&stub_bytes),
+                "json": stub_evidence,
+                "content_type": "application/json",
+                "upstream_status": 200,
+            })
+        );
+        let payload_bytes = BASE64_STANDARD
+            .decode(body["evidence"]["payload_b64"].as_str().unwrap())
+            .expect("payload decodes");
+        assert_eq!(payload_bytes, stub_bytes);
+
+        assert_eq!(
+            body["claims"],
+            json!({
+                "tee": "sev-snp",
+                "measurement": null,
+                "tcb": {
+                    "bootloader": null,
+                    "snp": null,
+                    "microcode": null,
+                    "tee": null,
+                    "fmc": null,
+                },
+                "workload": {
+                    "container_name": null,
+                    "image_reference_attested": null,
+                    "image_digest_attested": null,
+                    "namespace": null,
+                    "service_account": null,
+                    "init_data_hash": null,
+                },
+                "source": "aa_token",
+            })
+        );
+        assert_eq!(
+            body["claims_meta"],
+            json!({
+                "aa_token_error": null,
+                "aa_token_measurement": null,
+                "aa_token_measurement_matches_evidence": null,
+                "aa_token_measurement_mismatch": false,
+            })
+        );
+        assert_eq!(
+            body["identity"],
+            json!({
+                "attested": {
+                    "image_reference": null,
+                    "image_digest": null,
+                    "namespace": null,
+                    "service_account": null,
+                    "init_data_hash": null,
+                    "source": "aa_token",
+                }
+            })
+        );
+        assert_eq!(
+            body["server_verification"],
+            json!({
+                "verdict": "inconclusive",
+                "policy_sha256": null,
+                "checks": {
+                    "nonce_supplied": true,
+                    "attested_digest_present": false,
+                    "configured_digest_present": false,
+                    "attested_matches_configured": null,
+                },
+                "reasons": [],
+                "warnings": ["attested_digest_missing"],
+                "note": "Clients must still verify evidence signatures, cert chain, TCB, and nonce binding.",
+            })
+        );
+        assert_eq!(
+            body["policy"],
+            json!({"url": null, "sha256": null, "signature_url": null})
+        );
+        assert_eq!(
+            body["endorsements"],
+            json!({
+                "cert_chain": {"url": null, "fetch_by_client": true},
+                "tcb_info": {"url": null, "fetch_by_client": true},
+            })
+        );
     }
 }
