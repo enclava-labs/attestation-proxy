@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, State};
@@ -106,8 +106,8 @@ pub struct ProofInputsCache {
 
 struct CachedInputs {
     inputs: Arc<ProofInputs>,
-    material_stamp: Option<(SystemTime, u64)>,
-    cert_stamp: Option<(SystemTime, u64)>,
+    material_stamp: Option<[u8; 32]>,
+    cert_stamp: Option<[u8; 32]>,
     loaded_at: Instant,
 }
 
@@ -163,34 +163,26 @@ impl ProofInputsCache {
     }
 }
 
-async fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
-    let metadata = tokio::fs::metadata(path).await.ok()?;
-    let modified = metadata.modified().ok()?;
-    Some((modified, metadata.len()))
+/// SHA-256 of the file: modification time and length miss a same-size replacement.
+async fn file_stamp(path: &Path) -> Option<[u8; 32]> {
+    Some(Sha256::digest(tokio::fs::read(path).await.ok()?).into())
 }
 
 async fn load_inputs(
     material_path: &Path,
     cert_path: &Path,
     store: &MaterialStore,
-) -> Result<
-    (
-        ProofInputs,
-        Option<(SystemTime, u64)>,
-        Option<(SystemTime, u64)>,
-    ),
-    (u16, &'static str),
-> {
+) -> Result<(ProofInputs, Option<[u8; 32]>, Option<[u8; 32]>), (u16, &'static str)> {
     let material = tokio::fs::read(material_path)
         .await
         .map_err(|_| (503, "proof_material_unavailable"))?;
     proof::validate_static_material(&material).map_err(|_| (503, "proof_material_unavailable"))?;
-    let material_stamp = file_stamp(material_path).await;
+    let material_stamp = Some(Sha256::digest(&material).into());
 
     let cert_file = tokio::fs::read(cert_path)
         .await
         .map_err(|_| (503, "tls_identity_unavailable"))?;
-    let cert_stamp = file_stamp(cert_path).await;
+    let cert_stamp = Some(Sha256::digest(&cert_file).into());
     let tls_leaf_der = tls_leaf_der(&cert_file).map_err(|_| (503, "tls_identity_invalid"))?;
     let workload_hosts =
         proof::workload_hosts(&material).map_err(|_| (503, "proof_material_unavailable"))?;
