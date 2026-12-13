@@ -18,7 +18,7 @@ struct CachedBody {
 static KDS_CACHE: LazyLock<tokio::sync::Mutex<HashMap<String, CachedBody>>> =
     LazyLock::new(|| tokio::sync::Mutex::new(HashMap::new()));
 
-const STATIC_FIELDS: [(&str, usize); 5] = [
+pub(crate) const STATIC_FIELDS: [(&str, usize); 5] = [
     ("cc_init_data_toml", 196_608),
     ("workload_artifacts_json", 196_608),
     ("trustee_policy_json", 49_152),
@@ -68,7 +68,7 @@ pub fn validate_static_material(bytes: &[u8]) -> Result<(), ProofError> {
         .ok_or(ProofError::Malformed)
 }
 
-pub fn workload_allows_host(bytes: &[u8], host: &str) -> Result<bool, ProofError> {
+pub fn workload_hosts(bytes: &[u8]) -> Result<Vec<String>, ProofError> {
     validate_static_material(bytes)?;
     let mut cursor = 0;
     record(bytes, &mut cursor)?;
@@ -87,8 +87,12 @@ pub fn workload_allows_host(bytes: &[u8], host: &str) -> Result<bool, ProofError
         .into_iter()
         .flatten()
         .filter_map(Value::as_str);
-    Ok(direct
-        .chain(custom)
+    Ok(direct.chain(custom).map(str::to_string).collect())
+}
+
+pub fn workload_allows_host(bytes: &[u8], host: &str) -> Result<bool, ProofError> {
+    Ok(workload_hosts(bytes)?
+        .iter()
         .any(|allowed| allowed.eq_ignore_ascii_case(host)))
 }
 
@@ -254,7 +258,7 @@ pub fn pem_certificates(bytes: &[u8]) -> Result<Vec<Vec<u8>>, ProofError> {
         .ok_or(ProofError::Malformed)
 }
 
-pub fn certificate_covers_host(tls_leaf_der: &[u8], host: &str) -> Result<bool, ProofError> {
+pub fn certificate_dns_names(tls_leaf_der: &[u8]) -> Result<Vec<String>, ProofError> {
     use x509_cert::{
         der::Decode,
         ext::pkix::{name::GeneralName, SubjectAltName},
@@ -268,13 +272,23 @@ pub fn certificate_covers_host(tls_leaf_der: &[u8], host: &str) -> Result<bool, 
         .map_err(|_| ProofError::Malformed)?
         .ok_or(ProofError::Malformed)?
         .1;
-    Ok(names.0.iter().any(|name| match name {
-        GeneralName::DnsName(name) => dns_name_matches(name.as_str(), host),
-        _ => false,
-    }))
+    Ok(names
+        .0
+        .iter()
+        .filter_map(|name| match name {
+            GeneralName::DnsName(name) => Some(name.as_str().to_string()),
+            _ => None,
+        })
+        .collect())
 }
 
-fn dns_name_matches(pattern: &str, host: &str) -> bool {
+pub fn certificate_covers_host(tls_leaf_der: &[u8], host: &str) -> Result<bool, ProofError> {
+    Ok(certificate_dns_names(tls_leaf_der)?
+        .iter()
+        .any(|name| dns_name_matches(name, host)))
+}
+
+pub(crate) fn dns_name_matches(pattern: &str, host: &str) -> bool {
     if let Some(suffix) = pattern.strip_prefix("*.") {
         host.split_once('.')
             .is_some_and(|(_, host_suffix)| host_suffix.eq_ignore_ascii_case(suffix))

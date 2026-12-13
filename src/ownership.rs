@@ -245,6 +245,7 @@ impl BootstrapChallengePurpose {
     }
 }
 
+const PROOF_MATERIAL_PATH_PREFIX: &str = "/.well-known/confidential/proof-material/";
 const ALLOWED_PATHS: &[&str] = &[
     "/health",
     "/v1/attestation",
@@ -1004,7 +1005,7 @@ impl OwnershipGuard {
         if matches!(state, OwnershipState::Unlocked) {
             return false;
         }
-        !ALLOWED_PATHS.contains(&path)
+        !ALLOWED_PATHS.contains(&path) && !path.starts_with(PROOF_MATERIAL_PATH_PREFIX)
     }
 
     /// Returns JSON describing the ownership state.
@@ -1252,6 +1253,10 @@ mod tests {
         assert_eq!(body.get("status").and_then(Value::as_str), Some("locked"));
         assert_eq!(body.get("state").and_then(Value::as_str), Some("locked"));
         assert!(guard.should_gate(gated_path));
+        assert!(!guard.should_gate("/.well-known/confidential/proof-bundle"));
+        assert!(
+            !guard.should_gate("/.well-known/confidential/proof-material/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
 
         guard.set_unlocking();
         let (status, body) = guard.health_status();

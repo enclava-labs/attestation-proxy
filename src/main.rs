@@ -73,6 +73,7 @@ async fn main() {
         bootstrap_challenges: Arc::new(Mutex::new(VecDeque::new())),
         receipt_signer: Arc::new(ReceiptSigner::ephemeral()),
         tls_leaf_spki_sha256: tls_material.spki_sha256,
+        proof: Default::default(),
     };
 
     handlers::initialize_ownership_state(&state).await;
@@ -263,6 +264,10 @@ fn app_router(state: AppState, expose_config_routes: bool) -> Router {
             "/.well-known/confidential/proof-bundle",
             get(handlers::proof_bundle).options(handlers::proof_preflight),
         )
+        .route(
+            "/.well-known/confidential/proof-material/{digest}",
+            get(attestation_proxy::proof_material::proof_material),
+        )
         .route("/cdh/resource/{*path}", get(handlers::cdh_resource))
         .route("/unlock", post(handlers::unlock))
         .route("/.well-known/confidential/unlock", post(handlers::unlock))
@@ -415,6 +420,7 @@ mod main {
                 bootstrap_challenges: Arc::new(Mutex::new(VecDeque::new())),
                 receipt_signer: Arc::new(ReceiptSigner::ephemeral()),
                 tls_leaf_spki_sha256: [0x42; 32],
+                proof: Default::default(),
             };
             state.ownership.set_unlocked();
             state
