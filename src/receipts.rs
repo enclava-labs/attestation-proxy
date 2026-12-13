@@ -394,7 +394,7 @@ pub(crate) fn ce_v1_hash(records: &[(&str, &[u8])]) -> [u8; 32] {
     Sha256::digest(ce_v1_bytes(records)).into()
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
+pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {

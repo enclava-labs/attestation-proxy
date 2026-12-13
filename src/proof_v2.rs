@@ -321,6 +321,7 @@ pub async fn proof_bundle_v2(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::receipts::hex_lower;
     use axum::extract::{ConnectInfo, RawQuery, State};
     use axum::http::StatusCode;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -379,16 +380,6 @@ mod tests {
             );
         }
         headers
-    }
-
-    fn hex_lower(bytes: &[u8]) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut out = String::with_capacity(bytes.len() * 2);
-        for byte in bytes {
-            out.push(HEX[(byte >> 4) as usize] as char);
-            out.push(HEX[(byte & 0x0f) as usize] as char);
-        }
-        out
     }
 
     fn sha256(bytes: &[u8]) -> [u8; 32] {

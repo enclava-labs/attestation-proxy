@@ -142,8 +142,11 @@ The material route returns a named blob as `application/octet-stream`
 with `Cache-Control: public, max-age=31536000, immutable` and
 credential-free CORS, or `404`. The proxy keeps serving the last two
 digests of each kind, so a response issued just before a certificate
-renewal or CRL refresh can still be completed. It is reachable while the
-instance is locked, like the proof-bundle route.
+renewal or CRL refresh can still be completed. A `404` for a digest that
+a response named means the proxy no longer holds that blob (it left the
+two-digest window, or the proxy restarted and has not produced a quote
+since); request a new bundle. The route is reachable while the instance
+is locked, like the proof-bundle route.
 
 Quote pacing is shared by every route that produces a quote (v2 batches,
 v1 bundles, `GET /v1/attestation`): at most one quote in flight and at
