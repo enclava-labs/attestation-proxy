@@ -6793,6 +6793,8 @@ mod tests {
         // crates/enclava-cli/src/tee_client/tests/mod.rs,
         // `terminal_bootstrap_error_codes_are_the_stable_contract`) and equal
         // to the producer's code table (crates/enclava-init/src/safe_diagnostics.rs).
+        // Below: the two statistic bounds, pinned the same way against the
+        // CLI's filters in the same file.
         assert_eq!(
             [
                 INIT_ERROR_CODE_RATE_LIMITED,
@@ -6806,6 +6808,17 @@ mod tests {
                 "tls_broker_transport_failed",
                 "enclava_init_failed",
             ]
+        );
+        // The two bounds are part of the same paired contract (the CLI's
+        // filters in the same file): pinned as independent literals so a cap
+        // change to either shows up here as a red test, not as a silent
+        // disagreement between the proxy and the CLI.
+        assert_eq!(
+            [
+                INIT_ERROR_TRANSPORT_ATTEMPTS_MAX as u64,
+                INIT_ERROR_TRANSPORT_ELAPSED_MS_MAX,
+            ],
+            [10_000u64, 3_600_000u64]
         );
     }
 
