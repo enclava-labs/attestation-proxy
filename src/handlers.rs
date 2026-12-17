@@ -1340,6 +1340,17 @@ const INIT_FAILED_STEPS: [&str; 8] = [
 const INIT_ERROR_CODE_RATE_LIMITED: &str = "acme_rate_limited";
 const INIT_ERROR_CODE_CERTIFICATE_ISSUANCE_FAILED: &str = "acme_certificate_issuance_failed";
 const INIT_ERROR_CODE_INIT_FAILED: &str = "enclava_init_failed";
+/// The bounded broker-retry arm of cap#473 (enclava-labs/cap): enclava-init
+/// raises it when the TLS certificate broker stayed unreachable through its
+/// whole retry budget. Unlike the three codes above it carries two integer
+/// statistics, surfaced only for this code and only inside the CLI's bounds.
+const INIT_ERROR_CODE_TLS_BROKER_TRANSPORT_FAILED: &str = "tls_broker_transport_failed";
+/// Upper bounds for the two `tls_broker_transport_failed` statistics — the
+/// CLI's own (enclava-labs/cap, crates/enclava-cli/src/tee_client.rs). A value
+/// beyond a bound, or not a JSON integer, is dropped (absent): never rounded,
+/// clamped, or echoed.
+const INIT_ERROR_TRANSPORT_ATTEMPTS_MAX: u32 = 10_000;
+const INIT_ERROR_TRANSPORT_ELAPSED_MS_MAX: u64 = 3_600_000;
 
 /// Maximum number of bytes ever read from the enclava-init stage file. The
 /// producer writes one short fixed phrase plus a newline; anything larger is
@@ -1365,13 +1376,19 @@ const INIT_STAGE_VOCABULARY: [&str; 12] = [
 ];
 
 /// Structured bootstrap init-failure diagnostic surfaced via `/status` while
-/// enclava-init is not ready. Contains only recognized exact codes and a
-/// validated deadline; raw error-file content never reaches it.
+/// enclava-init is not ready. Contains only recognized exact codes, a
+/// validated deadline, and — for the broker transport failure only — two
+/// bounded integer statistics; raw error-file content never reaches it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct BootstrapInitError {
     code: &'static str,
     step: Option<&'static str>,
     retry_after: Option<String>,
+    /// `transport_attempts` / `transport_elapsed_ms` from the error file:
+    /// `Some` only for `tls_broker_transport_failed`, as JSON integers inside
+    /// the CLI's bounds; `None` for every other code and for a dropped value.
+    transport_attempts: Option<u32>,
+    transport_elapsed_ms: Option<u64>,
 }
 
 impl BootstrapInitError {
@@ -1383,13 +1400,17 @@ impl BootstrapInitError {
             code: INIT_ERROR_CODE_INIT_FAILED,
             step: None,
             retry_after: None,
+            transport_attempts: None,
+            transport_elapsed_ms: None,
         }
     }
 
     /// Exact wire contract for the `bootstrap_error` status object: the
-    /// three documented fields plus `failed_step`, emitted ONLY when the
-    /// error file carried an allowlisted step literal — nothing echoed
-    /// from the error file.
+    /// three documented fields, `failed_step` (emitted ONLY when the error
+    /// file carried an allowlisted step literal), and `transport_attempts` /
+    /// `transport_elapsed_ms` (emitted ONLY for the broker transport failure
+    /// and only when each was a bounded JSON integer) — nothing echoed from
+    /// the error file.
     fn status_json(&self) -> Value {
         let mut object = json!({
             "error": self.code,
@@ -1399,15 +1420,28 @@ impl BootstrapInitError {
         if let Some(step) = self.step {
             object["failed_step"] = json!(step);
         }
+        if let Some(attempts) = self.transport_attempts {
+            object["transport_attempts"] = json!(attempts);
+        }
+        if let Some(elapsed_ms) = self.transport_elapsed_ms {
+            object["transport_elapsed_ms"] = json!(elapsed_ms);
+        }
         object
     }
 
     /// Stable, fixed-vocabulary detail for ownership error strings and logs.
+    /// The composite `<init_failed>:<code>` is reserved for the two ACME codes
+    /// (it is a head the downstream `tee_error` grammar admits); every other
+    /// recognized code — the broker transport failure included — keeps the
+    /// plain generic detail, byte-for-byte what it yielded before recognition.
     fn ownership_detail(&self) -> String {
-        if self.code == INIT_ERROR_CODE_INIT_FAILED {
-            INIT_ERROR_CODE_INIT_FAILED.to_string()
-        } else {
+        if matches!(
+            self.code,
+            INIT_ERROR_CODE_RATE_LIMITED | INIT_ERROR_CODE_CERTIFICATE_ISSUANCE_FAILED
+        ) {
             format!("{INIT_ERROR_CODE_INIT_FAILED}:{}", self.code)
+        } else {
+            INIT_ERROR_CODE_INIT_FAILED.to_string()
         }
     }
 }
@@ -1421,7 +1455,10 @@ impl BootstrapInitError {
 /// `null` while the recognized safe terminal code is retained; the raw value
 /// is never echoed. The `failed_step` sibling (cap#428) is kept only on an
 /// exact match against the fixed step vocabulary and never influences the
-/// code, the deadline, or the collapse decision.
+/// code, the deadline, or the collapse decision. The two cap#473 statistics
+/// (`transport_attempts`, `transport_elapsed_ms`) are read the same way —
+/// after recognition, only for `tls_broker_transport_failed`, as bounded JSON
+/// integers — and a dropped value never affects the rest.
 fn parse_bootstrap_init_error(bytes: &[u8]) -> BootstrapInitError {
     let now_unix = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1446,6 +1483,9 @@ fn parse_bootstrap_init_error_at(bytes: &[u8], now_unix: i64) -> BootstrapInitEr
             INIT_ERROR_CODE_CERTIFICATE_ISSUANCE_FAILED
         }
         Some(INIT_ERROR_CODE_INIT_FAILED) => INIT_ERROR_CODE_INIT_FAILED,
+        Some(INIT_ERROR_CODE_TLS_BROKER_TRANSPORT_FAILED) => {
+            INIT_ERROR_CODE_TLS_BROKER_TRANSPORT_FAILED
+        }
         _ => return BootstrapInitError::generic(),
     };
     if fields.get("terminal").and_then(Value::as_bool) != Some(true) {
@@ -1476,10 +1516,32 @@ fn parse_bootstrap_init_error_at(bytes: &[u8], now_unix: i64) -> BootstrapInitEr
         }
         Some(_) => None,
     };
+    // The cap#473 statistics: sibling fields read only AFTER recognition and
+    // only for the broker transport failure — an unknown code carrying them
+    // collapsed above and never reaches this point. JSON integers only, each
+    // inside the CLI's bound; anything else leaves that sibling absent without
+    // touching the code, the step, or the deadline.
+    let (transport_attempts, transport_elapsed_ms) =
+        if code == INIT_ERROR_CODE_TLS_BROKER_TRANSPORT_FAILED {
+            let attempts = fields
+                .get("transport_attempts")
+                .and_then(Value::as_u64)
+                .and_then(|raw| u32::try_from(raw).ok())
+                .filter(|bounded| *bounded <= INIT_ERROR_TRANSPORT_ATTEMPTS_MAX);
+            let elapsed_ms = fields
+                .get("transport_elapsed_ms")
+                .and_then(Value::as_u64)
+                .filter(|bounded| *bounded <= INIT_ERROR_TRANSPORT_ELAPSED_MS_MAX);
+            (attempts, elapsed_ms)
+        } else {
+            (None, None)
+        };
     BootstrapInitError {
         code,
         step,
         retry_after,
+        transport_attempts,
+        transport_elapsed_ms,
     }
 }
 
@@ -5284,6 +5346,75 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn status_reports_typed_tls_broker_transport_failure_with_statistics() {
+        // The error file is the producer's own fixture (enclava-labs/cap,
+        // crates/enclava-init/src/tls_certificate.rs, the cap#471 test that
+        // renders `SafeBootstrapDiagnostic::transport_failed(23, 285_000)`),
+        // copied as a literal: the writer names each transport key twice and
+        // the last value wins.
+        let (state, _ready_path, _error_path, _signal_dir, _token_file, _api_server) =
+            status_test_state_with_init_files(
+                "status-tls-broker-transport-failed",
+                Some(b"not-ready\n"),
+                Some(
+                    br#"{"error":"tls_broker_transport_failed","terminal":true,"retry_after":null,"failed_stage":null,"failed_step":null,"transport_attempts":null,"transport_elapsed_ms":null,"transport_attempts":23,"transport_elapsed_ms":285000}"#,
+                ),
+            )
+            .await;
+
+        let response = status(State(state)).await;
+        assert_eq!(response.status().as_u16(), 200);
+        let body = read_json(response).await;
+        assert_eq!(
+            body.get("bootstrap_error"),
+            Some(&json!({
+                "error": "tls_broker_transport_failed",
+                "terminal": true,
+                "retry_after": null,
+                "transport_attempts": 23,
+                "transport_elapsed_ms": 285_000,
+            })),
+            "a broker transport failure must surface as the typed object with its statistics"
+        );
+    }
+
+    #[tokio::test]
+    async fn status_tls_broker_transport_failure_never_echoes_error_file_text() {
+        // The shape of `status_reports_structured_bootstrap_error_while_not_ready`,
+        // covering the two new fields: the typed object with its two integers
+        // is surfaced, and no other byte of the error file is.
+        let (state, _ready_path, _error_path, _signal_dir, _token_file, _api_server) =
+            status_test_state_with_init_files(
+                "status-tls-broker-transport-prose",
+                Some(b"not-ready\n"),
+                Some(
+                    br#"{"error":"tls_broker_transport_failed","terminal":true,"retry_after":null,"transport_attempts":23,"transport_elapsed_ms":285000,"detail":"SECRET-SYNTHETIC-PROSE"}"#,
+                ),
+            )
+            .await;
+
+        let response = status(State(state)).await;
+        assert_eq!(response.status().as_u16(), 200);
+        let body = read_json(response).await;
+        assert_eq!(
+            body.get("bootstrap_error"),
+            Some(&json!({
+                "error": "tls_broker_transport_failed",
+                "terminal": true,
+                "retry_after": null,
+                "transport_attempts": 23,
+                "transport_elapsed_ms": 285_000,
+            })),
+            "only the typed object with its two integers is surfaced"
+        );
+        let rendered = body.to_string();
+        assert!(
+            !rendered.contains("SECRET-SYNTHETIC-PROSE"),
+            "status must never echo error-file prose or extra fields: {rendered}"
+        );
+    }
+
+    #[tokio::test]
     async fn status_reports_structured_bootstrap_error_while_not_ready() {
         let (state, _ready_path, _error_path, _signal_dir, _token_file, _api_server) = status_test_state_with_init_files(
             "status-bootstrap-error",
@@ -6496,12 +6627,34 @@ mod tests {
             br#"{"error":"acme_rate_limited"}"#,
             br#"{"error":"acme_rate_limited","terminal":"true"}"#,
             br#"["acme_rate_limited"]"#,
+            br#"{"error":"tls_broker_transport_failed_v2","terminal":true,"transport_attempts":23,"transport_elapsed_ms":285000}"#,
+            br#"{"error":"TLS_BROKER_TRANSPORT_FAILED","terminal":true}"#,
+            br#"{"error":" tls_broker_transport_failed","terminal":true}"#,
+            br#"{"error":"enclava_init_failed:tls_broker_transport_failed","terminal":true}"#,
         ] {
             assert_eq!(
                 parse_bootstrap_init_error(bytes),
                 BootstrapInitError::generic(),
                 "input must collapse to the generic safe failure"
             );
+        }
+
+        // A code outside the recognized set never surfaces the cap#473
+        // statistics, even when it carries them: the siblings are read only
+        // after recognition, so an unknown future code — or the real code
+        // without `terminal: true` — degrades exactly as before, to generic(),
+        // with a status object free of any transport key.
+        for bytes in [
+            &br#"{"error":"provider_said_boom","terminal":true,"transport_attempts":23,"transport_elapsed_ms":285000}"#[..],
+            br#"{"error":"tls_broker_transport_failed_v2","terminal":true,"transport_attempts":23,"transport_elapsed_ms":285000}"#,
+            br#"{"error":"tls_broker_transport_failed","terminal":false,"transport_attempts":23,"transport_elapsed_ms":285000}"#,
+        ] {
+            let diagnostic = parse_bootstrap_init_error(bytes);
+            assert_eq!(diagnostic, BootstrapInitError::generic(), "{bytes:?}");
+            assert_eq!(diagnostic.ownership_detail(), INIT_ERROR_CODE_INIT_FAILED, "{bytes:?}");
+            let rendered = diagnostic.status_json();
+            assert!(rendered.get("transport_attempts").is_none(), "{bytes:?}");
+            assert!(rendered.get("transport_elapsed_ms").is_none(), "{bytes:?}");
         }
 
         // Invalid retry_after values degrade to null while the recognized
@@ -6524,6 +6677,149 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn parse_bootstrap_init_error_keeps_tls_broker_transport_failed_and_its_statistics() {
+        let typed = parse_bootstrap_init_error(
+            br#"{"error":"tls_broker_transport_failed","terminal":true,"retry_after":null,"failed_stage":null,"failed_step":null,"transport_attempts":23,"transport_elapsed_ms":285000}"#,
+        );
+        assert_eq!(typed.code, INIT_ERROR_CODE_TLS_BROKER_TRANSPORT_FAILED);
+        assert_eq!(typed.step, None, "a broker failure never carries a step");
+        assert_eq!(typed.retry_after, None);
+        assert_eq!(typed.transport_attempts, Some(23));
+        assert_eq!(typed.transport_elapsed_ms, Some(285_000));
+        assert_eq!(typed.ownership_detail(), INIT_ERROR_CODE_INIT_FAILED);
+        assert_eq!(
+            typed.status_json(),
+            json!({
+                "error": "tls_broker_transport_failed",
+                "terminal": true,
+                "retry_after": null,
+                "transport_attempts": 23,
+                "transport_elapsed_ms": 285_000,
+            })
+        );
+
+        // The bounds are inclusive: the largest in-bound values are kept.
+        let at_bounds = parse_bootstrap_init_error(
+            br#"{"error":"tls_broker_transport_failed","terminal":true,"transport_attempts":10000,"transport_elapsed_ms":3600000}"#,
+        );
+        assert_eq!(at_bounds.transport_attempts, Some(10_000));
+        assert_eq!(at_bounds.transport_elapsed_ms, Some(3_600_000));
+
+        // A sibling beyond its bound or not a JSON integer is dropped — that
+        // sibling only: the code and the other statistic are untouched.
+        let with_siblings = |attempts: Value, elapsed_ms: Value| {
+            let payload = json!({
+                "error": "tls_broker_transport_failed",
+                "terminal": true,
+                "retry_after": null,
+                "transport_attempts": attempts,
+                "transport_elapsed_ms": elapsed_ms,
+            });
+            parse_bootstrap_init_error(payload.to_string().as_bytes())
+        };
+        for attempts in [
+            json!(10_001),
+            json!("23"),
+            json!(23.0),
+            json!(-1),
+            json!(true),
+        ] {
+            let diagnostic = with_siblings(attempts.clone(), json!(285_000));
+            assert_eq!(
+                diagnostic.code, INIT_ERROR_CODE_TLS_BROKER_TRANSPORT_FAILED,
+                "{attempts}"
+            );
+            assert_eq!(
+                diagnostic.transport_attempts, None,
+                "{attempts} must be dropped"
+            );
+            assert_eq!(
+                diagnostic.transport_elapsed_ms,
+                Some(285_000),
+                "{attempts}: the other statistic is kept"
+            );
+            let rendered = diagnostic.status_json();
+            assert_eq!(rendered.get("transport_attempts"), None, "{attempts}");
+            assert_eq!(
+                rendered.get("transport_elapsed_ms"),
+                Some(&json!(285_000)),
+                "{attempts}"
+            );
+        }
+        for elapsed_ms in [
+            json!(3_600_001),
+            json!("285000"),
+            json!(285_000.5),
+            json!(-1),
+            json!(false),
+        ] {
+            let diagnostic = with_siblings(json!(23), elapsed_ms.clone());
+            assert_eq!(
+                diagnostic.code, INIT_ERROR_CODE_TLS_BROKER_TRANSPORT_FAILED,
+                "{elapsed_ms}"
+            );
+            assert_eq!(
+                diagnostic.transport_attempts,
+                Some(23),
+                "{elapsed_ms}: the other statistic is kept"
+            );
+            assert_eq!(
+                diagnostic.transport_elapsed_ms, None,
+                "{elapsed_ms} must be dropped"
+            );
+        }
+
+        // Absent siblings stay absent; the code is still recognized.
+        let bare = parse_bootstrap_init_error(
+            br#"{"error":"tls_broker_transport_failed","terminal":true}"#,
+        );
+        assert_eq!(bare.code, INIT_ERROR_CODE_TLS_BROKER_TRANSPORT_FAILED);
+        assert_eq!(
+            bare.status_json(),
+            json!({
+                "error": "tls_broker_transport_failed",
+                "terminal": true,
+                "retry_after": null,
+            })
+        );
+    }
+
+    #[test]
+    fn init_error_codes_match_the_paired_contracts() {
+        // An independent literal, in the CLI's pinned order (enclava-labs/cap,
+        // crates/enclava-cli/src/tee_client/tests/mod.rs,
+        // `terminal_bootstrap_error_codes_are_the_stable_contract`) and equal
+        // to the producer's code table (crates/enclava-init/src/safe_diagnostics.rs).
+        // Below: the two statistic bounds, pinned the same way against the
+        // CLI's filters in the same file.
+        assert_eq!(
+            [
+                INIT_ERROR_CODE_RATE_LIMITED,
+                INIT_ERROR_CODE_CERTIFICATE_ISSUANCE_FAILED,
+                INIT_ERROR_CODE_TLS_BROKER_TRANSPORT_FAILED,
+                INIT_ERROR_CODE_INIT_FAILED,
+            ],
+            [
+                "acme_rate_limited",
+                "acme_certificate_issuance_failed",
+                "tls_broker_transport_failed",
+                "enclava_init_failed",
+            ]
+        );
+        // The two bounds are part of the same paired contract (the CLI's
+        // filters in the same file): pinned as independent literals so a cap
+        // change to either shows up here as a red test, not as a silent
+        // disagreement between the proxy and the CLI.
+        assert_eq!(
+            [
+                INIT_ERROR_TRANSPORT_ATTEMPTS_MAX as u64,
+                INIT_ERROR_TRANSPORT_ELAPSED_MS_MAX,
+            ],
+            [10_000u64, 3_600_000u64]
+        );
     }
 
     #[test]
