@@ -268,7 +268,6 @@ fn app_router(state: AppState, expose_config_routes: bool) -> Router {
             "/.well-known/confidential/proof-material/{digest}",
             get(attestation_proxy::proof_material::proof_material),
         )
-        .route("/cdh/resource/{*path}", get(handlers::cdh_resource))
         .route("/unlock", post(handlers::unlock))
         .route("/.well-known/confidential/unlock", post(handlers::unlock))
         .route("/change-password", post(handlers::change_password))
@@ -322,7 +321,8 @@ fn app_router(state: AppState, expose_config_routes: bool) -> Router {
             )
             .route("/config", get(handlers::config_list))
     } else {
-        router
+        // Resource reads are an in-pod surface: loopback listener only.
+        router.route("/cdh/resource/{*path}", get(handlers::cdh_resource))
     };
 
     router
@@ -537,6 +537,24 @@ mod main {
                 .unwrap();
 
             assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+
+        #[tokio::test]
+        async fn tls_listener_does_not_route_resource_reads() {
+            // This path is exempt from the ownership gate, so it reaches the
+            // router in every ownership state.
+            let path = "/cdh/resource/default/example-tls/workload-secret-seed";
+            let response = super::super::tls_router(test_state())
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+
+            let response = super::super::http_router(test_state())
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_ne!(response.status(), StatusCode::NOT_FOUND);
         }
 
         #[tokio::test]
