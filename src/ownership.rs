@@ -27,6 +27,43 @@ use argon2::{Algorithm, Argon2, Params, Version};
 use hkdf::Hkdf;
 use sha2::Sha256;
 
+/// Run `f` as blocking work. On the multi-thread runtime the current worker
+/// hands its queued tasks to another thread first; elsewhere (current-thread
+/// runtime, or no runtime) the closure just runs.
+fn blocking_section<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            tokio::task::block_in_place(f)
+        }
+        _ => f(),
+    }
+}
+
+/// Serializes the password KDF (see `derive_hkdf_key`).
+static KDF_PERMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod kdf_in_flight {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    pub static NOW: AtomicUsize = AtomicUsize::new(0);
+    pub static MAX: AtomicUsize = AtomicUsize::new(0);
+
+    pub struct Guard;
+
+    pub fn enter() -> Guard {
+        let now = NOW.fetch_add(1, Ordering::SeqCst) + 1;
+        MAX.fetch_max(now, Ordering::SeqCst);
+        Guard
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            NOW.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
 pub const UNLOCK_MAX_ATTEMPTS: usize = 5;
 pub const UNLOCK_WINDOW_SECONDS: u64 = 60;
 pub const BOOTSTRAP_CHALLENGE_MAX_ACTIVE: usize = 32;
@@ -577,7 +614,16 @@ impl OwnershipGuard {
         }
 
         let salt = Zeroizing::new(instance_id.as_bytes().to_vec());
-        let result = (|| {
+        // One derivation at a time: each holds a 64-MiB Argon2id arena, and
+        // the container's memory limit is sized for one. Handlers call this
+        // inline from async code, so both the wait for the permit and the
+        // derivation itself are handed to the runtime as blocking work: a
+        // queue of derivations must not park the workers that serve health
+        // and status.
+        let result = blocking_section(|| {
+            let _one_arena = KDF_PERMIT.lock().unwrap_or_else(|e| e.into_inner());
+            #[cfg(test)]
+            let _in_flight = kdf_in_flight::enter();
             let params = Params::new(65536, 3, 1, Some(32))
                 .map_err(|err| OwnershipError::Kdf(err.to_string()))?;
             let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
@@ -602,7 +648,7 @@ impl OwnershipGuard {
             }
 
             Ok(derived)
-        })();
+        });
 
         password.zeroize();
         result
@@ -1458,6 +1504,73 @@ mod tests {
             guard.decrypt_owner_seed(envelope.as_bytes(), &bad_wrap_key),
             Err(OwnershipError::WrongPassword)
         );
+    }
+
+    #[test]
+    fn password_kdf_runs_one_derivation_at_a_time() {
+        let signal_dir = test_signal_dir("kdf-one-at-a-time");
+        let guard = std::sync::Arc::new(OwnershipGuard::new_with_signal_dir(
+            "level1".to_string(),
+            signal_dir.path.clone(),
+        ));
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let guard = guard.clone();
+                std::thread::spawn(move || {
+                    let mut password = Zeroizing::new(b"correct horse".to_vec());
+                    guard
+                        .derive_password_wrap_key(&mut password, "instance-abc")
+                        .expect("derive")
+                })
+            })
+            .collect();
+        let keys: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+        assert!(keys.windows(2).all(|w| w[0].as_slice() == w[1].as_slice()));
+        assert_eq!(
+            kdf_in_flight::MAX.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "more than one Argon2id arena was live at once"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn derivations_waiting_for_the_permit_leave_the_runtime_responsive() {
+        let signal_dir = test_signal_dir("kdf-queue-responsive");
+        let guard = std::sync::Arc::new(OwnershipGuard::new_with_signal_dir(
+            "level1".to_string(),
+            signal_dir.path.clone(),
+        ));
+        // Hold the permit so every derivation below waits for it: one per
+        // worker, which parks the whole runtime unless the wait is handed
+        // over as blocking work.
+        let permit = KDF_PERMIT.lock().unwrap_or_else(|e| e.into_inner());
+        let derivations: Vec<_> = (0..2)
+            .map(|_| {
+                let guard = guard.clone();
+                tokio::spawn(async move {
+                    let mut password = Zeroizing::new(b"correct horse".to_vec());
+                    guard
+                        .derive_password_wrap_key(&mut password, "instance-abc")
+                        .expect("derive");
+                })
+            })
+            .collect();
+        // Wait on a plain thread channel: with every worker parked the
+        // runtime's own timers would stall too.
+        let (served_tx, served_rx) = std::sync::mpsc::channel();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        tokio::spawn(async move {
+            let _ = served_tx.send("served");
+        });
+        let served = served_rx.recv_timeout(std::time::Duration::from_secs(2));
+        drop(permit);
+        assert_eq!(
+            served.expect("an unrelated task must run while derivations wait"),
+            "served"
+        );
+        for derivation in derivations {
+            derivation.await.expect("derivation task");
+        }
     }
 
     #[test]
