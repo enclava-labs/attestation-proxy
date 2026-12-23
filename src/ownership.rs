@@ -304,6 +304,9 @@ const ALLOWED_PATHS: &[&str] = &[
     "/.well-known/confidential/logs",
     "/status",
     "/.well-known/confidential/status",
+    // Token-authenticated. Images are unpacked when the pod starts, so the
+    // figures matter before the owner unlocks.
+    "/.well-known/confidential/guest-resources",
 ];
 
 fn is_tls_seed_cdh_path(path: &str) -> bool {
