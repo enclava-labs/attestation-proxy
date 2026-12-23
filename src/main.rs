@@ -254,6 +254,12 @@ fn app_router(state: AppState, expose_config_routes: bool) -> Router {
         .route("/health", get(handlers::health))
         .route("/status", get(handlers::status))
         .route("/.well-known/confidential/status", get(handlers::status))
+        // Guest memory and root filesystem figures (JWT-authenticated). On
+        // both listeners, like the status route, so CAP reads it the same way.
+        .route(
+            "/.well-known/confidential/guest-resources",
+            get(attestation_proxy::guest_resources::guest_resources),
+        )
         .route("/v1/attestation/info", get(handlers::attestation_info))
         .route("/v1/attestation", get(handlers::attestation))
         .route(
@@ -375,11 +381,15 @@ mod main {
 
         use attestation_proxy::attestation::AaTokenCache;
         use attestation_proxy::config::Config;
+        use attestation_proxy::jwt::ApiTokenClaims;
         use attestation_proxy::ownership::OwnershipGuard;
         use attestation_proxy::receipts::ReceiptSigner;
         use attestation_proxy::AppState;
         use axum::body::{to_bytes, Body};
-        use axum::http::{Request, StatusCode};
+        use axum::http::{header, Request, StatusCode};
+        use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        use base64::Engine as _;
+        use ed25519_dalek::{Signer, SigningKey};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
         use tokio::sync::RwLock;
@@ -430,6 +440,59 @@ mod main {
             let mut state = test_state();
             Arc::get_mut(&mut state.config).unwrap().log_relay_url = log_relay_url;
             state
+        }
+
+        const GUEST_RESOURCES_PATH: &str = "/.well-known/confidential/guest-resources";
+
+        /// An unlocked instance that verifies CAP tokens against `cap_key`.
+        fn test_state_trusting(cap_key: &SigningKey) -> AppState {
+            let pubkey = URL_SAFE_NO_PAD.encode(cap_key.verifying_key().as_bytes());
+            let mut state = test_state();
+            Arc::get_mut(&mut state.config)
+                .unwrap()
+                .cap_api_signing_pubkey = pubkey;
+            state
+        }
+
+        fn cap_token(cap_key: &SigningKey, instance_id: &str, scope: &str) -> String {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_secs();
+            let claims = ApiTokenClaims {
+                org_id: "test-org".to_string(),
+                app_id: "a1b2c3d4-e5f6-7890-abcd-ef1234567890".to_string(),
+                instance_id: instance_id.to_string(),
+                scopes: vec![scope.to_string()],
+                iat: now,
+                exp: now + 300,
+                deployment_generation: None,
+            };
+            let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#);
+            let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).unwrap());
+            let message = format!("{header}.{payload}");
+            let signature = cap_key.sign(message.as_bytes());
+            format!("{message}.{}", URL_SAFE_NO_PAD.encode(signature.to_bytes()))
+        }
+
+        /// One request to `router`; returns the status and the JSON body.
+        async fn send(
+            router: axum::Router,
+            method: &str,
+            path: &str,
+            authorization: Option<&str>,
+        ) -> (StatusCode, serde_json::Value) {
+            let mut request = Request::builder().method(method).uri(path);
+            if let Some(authorization) = authorization {
+                request = request.header(header::AUTHORIZATION, authorization);
+            }
+            let response = router
+                .oneshot(request.body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            let status = response.status();
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            (status, serde_json::from_slice(&body).unwrap())
         }
 
         async fn spawn_log_relay(
@@ -483,6 +546,7 @@ mod main {
             assert!(!guard.should_gate("/health"));
             assert!(!guard.should_gate("/v1/attestation"));
             assert!(!guard.should_gate("/.well-known/confidential/logs"));
+            assert!(!guard.should_gate(GUEST_RESOURCES_PATH));
             assert!(guard.should_gate("/cdh/resource/default/key/1"));
 
             assert!(guard.begin_unlock_attempt().is_ok());
@@ -618,6 +682,153 @@ mod main {
                 .unwrap();
 
             assert_eq!(response.status(), StatusCode::CONFLICT);
+        }
+
+        #[tokio::test]
+        async fn guest_resources_route_refuses_a_request_without_a_valid_cap_token() {
+            let cap_key = SigningKey::from_bytes(&[7; 32]);
+            let other_key = SigningKey::from_bytes(&[8; 32]);
+            let state = test_state_trusting(&cap_key);
+            state.ownership.set_locked();
+
+            let bearer = |key: &SigningKey, instance_id: &str, scope: &str| {
+                Some(format!("Bearer {}", cap_token(key, instance_id, scope)))
+            };
+            let cases = [
+                (
+                    None,
+                    StatusCode::UNAUTHORIZED,
+                    "missing_authorization_header",
+                ),
+                (
+                    Some("Basic dXNlcjpwYXNz".to_string()),
+                    StatusCode::UNAUTHORIZED,
+                    "invalid_authorization_format",
+                ),
+                (
+                    bearer(&other_key, "instance-test-01", "guest-resources:read"),
+                    StatusCode::UNAUTHORIZED,
+                    "signature_invalid",
+                ),
+                (
+                    bearer(&cap_key, "another-instance", "guest-resources:read"),
+                    StatusCode::FORBIDDEN,
+                    "instance_id_mismatch",
+                ),
+                (
+                    bearer(&cap_key, "instance-test-01", "config:write"),
+                    StatusCode::FORBIDDEN,
+                    "scope_missing:guest-resources:read",
+                ),
+                (
+                    bearer(&cap_key, "instance-test-01", "teardown"),
+                    StatusCode::FORBIDDEN,
+                    "scope_missing:guest-resources:read",
+                ),
+            ];
+
+            for (authorization, expected_status, expected_detail) in cases {
+                for router in [
+                    super::super::http_router(state.clone()),
+                    super::super::tls_router(state.clone()),
+                ] {
+                    let (status, body) = send(
+                        router,
+                        "GET",
+                        GUEST_RESOURCES_PATH,
+                        authorization.as_deref(),
+                    )
+                    .await;
+                    assert_eq!(status, expected_status, "{expected_detail}");
+                    assert_eq!(
+                        body,
+                        serde_json::json!({
+                            "error": "jwt_auth_failed",
+                            "detail": expected_detail,
+                        })
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn guest_resources_route_answers_a_cap_token_before_unlock() {
+            let cap_key = SigningKey::from_bytes(&[7; 32]);
+            let state = test_state_trusting(&cap_key);
+            state.ownership.set_locked();
+            let authorization = format!(
+                "Bearer {}",
+                cap_token(&cap_key, "instance-test-01", "guest-resources:read")
+            );
+
+            for router in [
+                super::super::http_router(state.clone()),
+                super::super::tls_router(state.clone()),
+            ] {
+                let (status, body) =
+                    send(router, "GET", GUEST_RESOURCES_PATH, Some(&authorization)).await;
+                assert_eq!(status, StatusCode::OK);
+                let mut keys: Vec<&str> = body
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .map(String::as_str)
+                    .collect();
+                keys.sort_unstable();
+                assert_eq!(
+                    keys,
+                    [
+                        "memory_available_mib",
+                        "memory_total_mib",
+                        "rootfs_total_mib",
+                        "rootfs_used_mib",
+                        "sampled_at",
+                    ]
+                );
+            }
+        }
+
+        #[tokio::test]
+        async fn guest_resources_token_opens_no_other_token_route() {
+            let cap_key = SigningKey::from_bytes(&[7; 32]);
+            // Unlocked, so the ownership gate lets the config and teardown
+            // routes reach their own token checks.
+            let state = test_state_trusting(&cap_key);
+            let authorization = format!(
+                "Bearer {}",
+                cap_token(&cap_key, "instance-test-01", "guest-resources:read")
+            );
+
+            for (router, method, path, expected_detail) in [
+                (
+                    super::super::tls_router(state.clone()),
+                    "PUT",
+                    "/.well-known/confidential/config/SECRET",
+                    "scope_missing:config:write",
+                ),
+                (
+                    super::super::tls_router(state.clone()),
+                    "GET",
+                    "/.well-known/confidential/config",
+                    "scope_missing:config:write",
+                ),
+                (
+                    super::super::tls_router(state.clone()),
+                    "POST",
+                    "/.well-known/confidential/teardown",
+                    "scope_missing:teardown",
+                ),
+                (
+                    super::super::http_router(state.clone()),
+                    "POST",
+                    "/.well-known/confidential/teardown",
+                    "scope_missing:teardown",
+                ),
+            ] {
+                let (status, body) = send(router, method, path, Some(&authorization)).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method} {path}");
+                assert_eq!(body["detail"], expected_detail, "{method} {path}");
+            }
         }
     }
 }

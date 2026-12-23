@@ -14,6 +14,7 @@ replaced; mnemonic recovery (`POST /recover`) is the owner's way back.
 
 - `GET /health`
 - `GET /status`
+- `GET /.well-known/confidential/guest-resources` — guest memory and root filesystem figures; requires a CAP-signed token
 - `GET /v1/attestation?nonce=<base64-32B>&domain=<host>&leaf_spki_sha256=<hex-or-base64-32B>`
 - `GET /v1/attestation/info`
 - `GET /.well-known/confidential/proof-bundle?nonce=<base64url-32B>`
@@ -90,6 +91,51 @@ read. The stage path is derived from the ready sentinel path (producer
 defaults `/run/enclava/init-ready` and `/run/enclava/init-stage` share the
 init surface directory); an empty ready path disables the readiness
 feature and with it this diagnostic.
+
+## Guest resource figures
+
+Container images are unpacked into a filesystem held in guest memory, and what
+containers write to their root filesystems is stored there as well, so both
+count against the VM's RAM.
+`GET /.well-known/confidential/guest-resources` returns one sample of how much
+of that filesystem and of guest memory is in use:
+
+```json
+{
+  "sampled_at": "2026-12-23T08:00:00.000000+00:00",
+  "memory_total_mib": 784,
+  "memory_available_mib": 302,
+  "rootfs_total_mib": 392,
+  "rootfs_used_mib": 372
+}
+```
+
+- `memory_total_mib` and `memory_available_mib` are `MemTotal` and
+  `MemAvailable` from `/proc/meminfo`, which is guest-wide inside the
+  container.
+- `rootfs_total_mib` and `rootfs_used_mib` come from `statvfs` on `/`. The
+  proxy's root is an overlay on the filesystem that holds every unpacked
+  image and every container's writable layer, so they are the size and usage
+  of that shared filesystem, not of the proxy's own image.
+- All four are whole MiB, rounded down. A figure that cannot be read is
+  `null`; the others are still reported and the route still answers `200`.
+- `sampled_at` is the guest's UTC time at the read. Every request reads the
+  figures again; nothing is cached.
+
+The route requires `Authorization: Bearer <token>`: a CAP-signed token for this
+instance with the `guest-resources:read` scope, verified against
+`CAP_API_SIGNING_PUBKEY` like the config and teardown tokens. Any other request
+is refused with `{"error": "jwt_auth_failed", "detail": "<reason>"}` before a
+figure is read: `401` or `403`, or `500` when no signing key is configured. A
+config or teardown token does not open it, and its token opens neither of
+those routes. It is served on both listeners and in every ownership state,
+because images are unpacked when the pod starts, before the owner unlocks.
+
+`GET /status` is unauthenticated and does not carry these figures. They are
+guest-wide totals (nothing per process, nothing read from tenant files, no
+paths, no names), but they follow what the workload does: available memory
+moves with its activity, and the filesystem figures reflect the size of its
+image and what its containers write.
 
 ## Attestation REPORT_DATA binding
 

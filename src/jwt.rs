@@ -1,5 +1,5 @@
 // attestation-proxy/src/jwt.rs
-//! JWT verification for API-issued config and teardown tokens.
+//! JWT verification for API-issued config, teardown and guest-resource tokens.
 //!
 //! Tokens are Ed25519-signed (alg: EdDSA) by the CAP API. The proxy
 //! verifies the signature against a public key provided at startup
@@ -237,6 +237,41 @@ impl FromRequestParts<crate::AppState> for TeardownAuth {
             .map_err(|e| JwtRejection { error: e })?;
 
         Ok(TeardownAuth(claims))
+    }
+}
+
+/// Axum extractor that verifies a JWT with `guest-resources:read` scope.
+pub struct GuestResourcesAuth(pub ApiTokenClaims);
+
+impl FromRequestParts<crate::AppState> for GuestResourcesAuth {
+    type Rejection = JwtRejection;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &crate::AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let auth_header = parts
+            .headers
+            .get(header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or(JwtRejection {
+                error: JwtError::MissingHeader,
+            })?;
+
+        let token = extract_bearer_token(auth_header).map_err(|e| JwtRejection { error: e })?;
+
+        let pubkey = parse_signing_pubkey(&state.config.cap_api_signing_pubkey)
+            .map_err(|e| JwtRejection { error: e })?;
+
+        let claims = verify_token(
+            token,
+            &pubkey,
+            &state.config.instance_id,
+            "guest-resources:read",
+        )
+        .map_err(|e| JwtRejection { error: e })?;
+
+        Ok(GuestResourcesAuth(claims))
     }
 }
 
