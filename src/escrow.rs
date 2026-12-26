@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
@@ -20,6 +21,14 @@ pub enum EscrowValueUpdate<'a> {
     Keep,
     Remove,
     Set(&'a [u8]),
+}
+
+/// Outcome of a create-only owner-seed envelope write.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnvelopeCreate {
+    Created,
+    /// Owner seed material is already stored; nothing was written.
+    AlreadyExists,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -103,6 +112,64 @@ fn write_atomic(path: &Path, key: &str, bytes: &[u8]) -> Result<(), OwnershipErr
     fs::rename(&tmp_path, path)
         .map_err(|err| OwnershipError::Store(format!("owner_escrow_rename_failed:{key}:{err}")))?;
     sync_parent_dir(path, key)
+}
+
+/// Like `write_atomic`, but never replaces an existing file: the complete
+/// envelope is written to a temporary file of its own (unique name, created
+/// exclusively) and hard-linked into place, which fails if `path` exists.
+fn create_atomic(path: &Path, key: &str, bytes: &[u8]) -> Result<EnvelopeCreate, OwnershipError> {
+    static NEXT_TMP: AtomicU64 = AtomicU64::new(0);
+
+    let (tmp_path, mut tmp_file) = loop {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(format!(
+            ".{}.{}.tmp",
+            std::process::id(),
+            NEXT_TMP.fetch_add(1, Ordering::Relaxed)
+        ));
+        let tmp_path = PathBuf::from(name);
+        match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => break (tmp_path, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(OwnershipError::Store(format!(
+                    "owner_escrow_write_failed:{key}:{err}"
+                )))
+            }
+        }
+    };
+    let written = tmp_file
+        .write_all(bytes)
+        .map_err(|err| OwnershipError::Store(format!("owner_escrow_write_failed:{key}:{err}")))
+        .and_then(|()| {
+            tmp_file.sync_all().map_err(|err| {
+                OwnershipError::Store(format!("owner_escrow_sync_failed:{key}:{err}"))
+            })
+        });
+    let linked = match written {
+        Ok(()) => fs::hard_link(&tmp_path, path),
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+    let _ = fs::remove_file(&tmp_path);
+    match linked {
+        Ok(()) => {
+            sync_parent_dir(path, key)?;
+            Ok(EnvelopeCreate::Created)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            Ok(EnvelopeCreate::AlreadyExists)
+        }
+        Err(err) => Err(OwnershipError::Store(format!(
+            "owner_escrow_link_failed:{key}:{err}"
+        ))),
+    }
 }
 
 fn sync_parent_dir(path: &Path, key: &str) -> Result<(), OwnershipError> {
@@ -258,6 +325,51 @@ pub async fn load_owner_seed_material_from_files(
         encrypted: read_optional_file(&encrypted_path, &state.config.owner_escrow_encrypted_key)?,
         sealed: read_optional_file(&sealed_path, &state.config.owner_escrow_sealed_key)?,
     })
+}
+
+/// Store the password envelope of a first claim in the Secret. Create-only:
+/// if the Secret already holds owner seed material nothing is written. The
+/// update carries the `resourceVersion` that was read, so the API server
+/// refuses it if the Secret changed in between.
+pub async fn create_owner_seed_envelope(
+    state: &crate::AppState,
+    encrypted: &[u8],
+) -> Result<EnvelopeCreate, OwnershipError> {
+    let mut secret = fetch_secret(state).await?;
+    if secret
+        .data
+        .contains_key(&state.config.owner_escrow_encrypted_key)
+        || secret
+            .data
+            .contains_key(&state.config.owner_escrow_sealed_key)
+    {
+        return Ok(EnvelopeCreate::AlreadyExists);
+    }
+    secret.data.insert(
+        state.config.owner_escrow_encrypted_key.clone(),
+        BASE64_STANDARD.encode(encrypted),
+    );
+    put_secret(state, &secret).await?;
+    Ok(EnvelopeCreate::Created)
+}
+
+/// Store the password envelope of a first claim as a file. Create-only: if
+/// owner seed material already exists nothing is written.
+pub async fn create_owner_seed_envelope_file(
+    state: &crate::AppState,
+    encrypted: &[u8],
+) -> Result<EnvelopeCreate, OwnershipError> {
+    let encrypted_path =
+        owner_escrow_file_path(&state.config, &state.config.owner_escrow_encrypted_key)?;
+    let sealed_path = owner_escrow_file_path(&state.config, &state.config.owner_escrow_sealed_key)?;
+    if read_optional_file(&sealed_path, &state.config.owner_escrow_sealed_key)?.is_some() {
+        return Ok(EnvelopeCreate::AlreadyExists);
+    }
+    create_atomic(
+        &encrypted_path,
+        &state.config.owner_escrow_encrypted_key,
+        encrypted,
+    )
 }
 
 pub async fn update_owner_seed_material(

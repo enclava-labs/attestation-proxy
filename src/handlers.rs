@@ -23,7 +23,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as Tokio
 use zeroize::Zeroizing;
 
 use crate::attestation;
-use crate::escrow::{self, EscrowValueUpdate, OwnerSeedMaterial};
+use crate::escrow::{self, EnvelopeCreate, EscrowValueUpdate, OwnerSeedMaterial};
 use crate::kbs;
 use crate::ownership::utc_now;
 use crate::ownership::{
@@ -1101,13 +1101,11 @@ async fn refresh_ownership_state(
     // overwrite the only existing seed.
     if material.encrypted.is_some() || material.sealed.is_some() {
         state.ownership.set_locked();
-    } else if state.ownership.is_unlocking() {
-        // Preserve an active unlock/recovery reservation while KBS still has no
-        // visible envelope; the in-flight operation owns the state transition.
-    } else if state.ownership.is_unclaimed() {
-        state.ownership.set_unclaimed_preserving_attempts();
     } else {
-        state.ownership.set_unclaimed();
+        // One decision under the ownership lock: an active unlock, recovery
+        // or first-claim reservation is preserved while no envelope is
+        // visible; the in-flight operation owns the state transition.
+        state.ownership.apply_no_owner_seed_observed();
     }
     Ok(OwnershipObservation {
         encrypted_present: material.encrypted.is_some(),
@@ -1176,6 +1174,46 @@ async fn apply_kbs_owner_seed_update(
             kbs::put_kbs_workload_resource(state, resource_path, bytes, mode).await?;
             Ok(true)
         }
+    }
+}
+
+/// Store the password envelope of a first claim. Create-only on every
+/// backend: existing owner seed material is never replaced or removed here,
+/// and is reported as `EnvelopeCreate::AlreadyExists`.
+async fn create_owner_seed_envelope(
+    state: &AppState,
+    encrypted: &[u8],
+) -> Result<EnvelopeCreate, OwnershipError> {
+    match state.config.owner_ciphertext_backend.as_str() {
+        "filesystem" => escrow::create_owner_seed_envelope_file(state, encrypted).await,
+        "kubernetes-secret" => escrow::create_owner_seed_envelope(state, encrypted).await,
+        "kbs-resource" => {
+            let existing = load_owner_seed_material(state, kbs::FetchRetryBudget::Bridged).await?;
+            if existing.encrypted.is_some() || existing.sealed.is_some() {
+                return Ok(EnvelopeCreate::AlreadyExists);
+            }
+            let resource_path = &state.config.owner_seed_encrypted_kbs_path;
+            match kbs::put_kbs_workload_resource(
+                state,
+                resource_path,
+                encrypted,
+                kbs::WorkloadResourceWriteMode::Create,
+            )
+            .await
+            {
+                Ok(()) => Ok(EnvelopeCreate::Created),
+                // The KBS answers a create whose resource already exists
+                // with 412 Precondition Failed.
+                Err(OwnershipError::Store(detail)) if detail == "kbs_workload_put_non_200:412:" => {
+                    kbs::evict_kbs_cache_entry(state, resource_path).await;
+                    Ok(EnvelopeCreate::AlreadyExists)
+                }
+                Err(err) => Err(err),
+            }
+        }
+        other => Err(OwnershipError::Store(format!(
+            "unsupported_owner_ciphertext_backend:{other}"
+        ))),
     }
 }
 
@@ -3124,6 +3162,21 @@ pub async fn bootstrap_challenge(
     )
 }
 
+/// Returns a first claim's reservation to `Unclaimed` when the request ends
+/// (an error response, or the handler future dropped on client disconnect)
+/// before its envelope is stored. Once the claim moved the state on, the
+/// drop is a no-op.
+struct FirstClaimReservation {
+    ownership: std::sync::Arc<crate::ownership::OwnershipGuard>,
+    generation: u64,
+}
+
+impl Drop for FirstClaimReservation {
+    fn drop(&mut self) {
+        self.ownership.release_first_claim(self.generation);
+    }
+}
+
 pub async fn bootstrap_claim(
     State(state): State<AppState>,
     Json(mut payload): Json<BootstrapClaimRequest>,
@@ -3143,6 +3196,21 @@ pub async fn bootstrap_claim(
     if payload.password.trim().is_empty() {
         return json_response(400, &json!({"error": "password_required"}));
     }
+
+    // Overlapping first-claim requests are answered one at a time: the
+    // request that takes the reservation runs, any other gets 409. The
+    // reservation is released if this request ends before its envelope is
+    // stored, so a failed attempt leaves the instance claimable.
+    let Some(generation) = state.ownership.begin_first_claim() else {
+        return json_response(
+            409,
+            &json!({"error": "already_claimed", "state": state.ownership.state_json()}),
+        );
+    };
+    let _reservation = FirstClaimReservation {
+        ownership: state.ownership.clone(),
+        generation,
+    };
 
     let challenge_ok =
         consume_bootstrap_challenge(&state, &payload.challenge, BootstrapChallengePurpose::Claim);
@@ -3205,17 +3273,24 @@ pub async fn bootstrap_claim(
         }
     };
 
-    if let Err(err) = update_owner_seed_material(
-        &state,
-        EscrowValueUpdate::Set(&encrypted),
-        EscrowValueUpdate::Remove,
-    )
-    .await
-    {
-        return json_response(
-            500,
-            &json!({"error": "claim_failed", "detail": err.to_string()}),
-        );
+    match create_owner_seed_envelope(&state, &encrypted).await {
+        Ok(EnvelopeCreate::Created) => {}
+        Ok(EnvelopeCreate::AlreadyExists) => {
+            // Owner seed material is already stored: a first claim never
+            // replaces it. Only this request's own reservation becomes
+            // locked; a state another request has moved on is left as it is.
+            state.ownership.lock_first_claim(generation);
+            return json_response(
+                409,
+                &json!({"error": "already_claimed", "state": state.ownership.state_json()}),
+            );
+        }
+        Err(err) => {
+            return json_response(
+                500,
+                &json!({"error": "claim_failed", "detail": err.to_string()}),
+            );
+        }
     }
     state.ownership.set_locked();
 
@@ -7602,6 +7677,378 @@ mod tests {
         );
     }
 
+    const TEST_SEED_ENCRYPTED_KBS_PATH: &str = "default/instance-test-01-owner/seed-encrypted";
+
+    #[tokio::test]
+    async fn overlapping_first_claims_are_answered_one_at_a_time() {
+        let signal_dir = test_signal_dir("bootstrap-claim-overlap");
+        mark_password_slots_unlocked(&signal_dir.path);
+
+        let signing_key = SigningKey::from_bytes(&[21u8; 32]);
+        let api_server = spawn_test_api_server(
+            owner_escrow_secret_json(None, None),
+            test_identity_claims(&bootstrap_owner_pubkey_hash(&signing_key)),
+            HashMap::new(),
+        )
+        .await;
+        let state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            api_server.base_url(),
+            Some(TEST_SEED_ENCRYPTED_KBS_PATH.to_string()),
+        );
+        initialize_ownership_state(&state).await;
+        let first = signed_claim_request(&state, &signing_key, "claim-password").await;
+        let second = signed_claim_request(&state, &signing_key, "claim-password").await;
+
+        // The first request is held at its envelope write.
+        let write_gate = api_server.hold_next_workload_put();
+        let first_task = tokio::spawn(bootstrap_claim(State(state.clone()), Json(first)));
+        write_gate.wait_entered().await;
+
+        // The second request arrives while the first is in flight. It is
+        // either answered at once or seen waiting at its identity fetch.
+        state.aa_token_cache.write().await.invalidate();
+        let identity_gate = api_server.hold_aa_token_requests();
+        let mut second_task = tokio::spawn(bootstrap_claim(State(state.clone()), Json(second)));
+        let second_answered_at_once = tokio::select! {
+            response = &mut second_task => Some(response.expect("second claim task")),
+            _ = identity_gate.wait_entered() => None,
+        };
+
+        write_gate.open();
+        let first_response = first_task.await.expect("first claim task");
+        identity_gate.open();
+        let second_response = match second_answered_at_once {
+            Some(response) => response,
+            None => second_task.await.expect("second claim task"),
+        };
+
+        let first_status = first_response.status().as_u16();
+        let first_body = read_json(first_response).await;
+        let second_status = second_response.status().as_u16();
+        let second_body = read_json(second_response).await;
+        let envelope = api_server
+            .kbs_resource(TEST_SEED_ENCRYPTED_KBS_PATH)
+            .expect("stored envelope");
+        let stored_seed =
+            decrypt_owner_seed_with_password(&state, envelope.as_bytes(), "claim-password");
+        let stored_mnemonic = state
+            .ownership
+            .owner_seed_mnemonic(&stored_seed)
+            .expect("stored mnemonic");
+
+        assert_eq!(
+            (
+                first_status,
+                second_status,
+                first_body.get("owner_seed_mnemonic") == Some(&json!(stored_mnemonic)),
+            ),
+            (200, 409, true),
+            "one claim is accepted, the overlapping one is refused, and the stored \
+             envelope holds the accepted claim's seed: first={first_status} \
+             second={second_status} {second_body}"
+        );
+        assert_eq!(first_body.get("status"), Some(&json!("CLAIM_ACCEPTED")));
+        assert_eq!(second_body.get("error"), Some(&json!("already_claimed")));
+        assert!(second_body.get("owner_seed_mnemonic").is_none());
+        assert!(state.ownership.is_unlocked());
+    }
+
+    #[tokio::test]
+    async fn first_claim_failing_before_the_write_leaves_the_instance_claimable() {
+        let signal_dir = test_signal_dir("bootstrap-claim-failed-attempt");
+        mark_password_slots_unlocked(&signal_dir.path);
+
+        let signing_key = SigningKey::from_bytes(&[22u8; 32]);
+        let mut workload_resource_status_sequences = HashMap::new();
+        workload_resource_status_sequences
+            .insert(format!("PUT {TEST_SEED_ENCRYPTED_KBS_PATH}"), vec![500]);
+        let api_server = spawn_test_api_server_with_all_sequences(
+            owner_escrow_secret_json(None, None),
+            test_identity_claims(&bootstrap_owner_pubkey_hash(&signing_key)),
+            HashMap::new(),
+            HashMap::new(),
+            workload_resource_status_sequences,
+        )
+        .await;
+        let state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            api_server.base_url(),
+            Some(TEST_SEED_ENCRYPTED_KBS_PATH.to_string()),
+        );
+        initialize_ownership_state(&state).await;
+
+        // A challenge the proxy never issued.
+        let mut unknown_challenge =
+            signed_claim_request(&state, &signing_key, "claim-password").await;
+        unknown_challenge.challenge = BASE64_URL_SAFE_NO_PAD.encode([0x5a; 32]);
+        let response = bootstrap_claim(State(state.clone()), Json(unknown_challenge)).await;
+        assert_eq!(response.status().as_u16(), 400);
+        assert_eq!(
+            read_json(response).await.get("error"),
+            Some(&json!("bootstrap_challenge_invalid"))
+        );
+        assert!(state.ownership.is_unclaimed());
+
+        // A signature from a key the workload identity does not pin.
+        let other_key = SigningKey::from_bytes(&[23u8; 32]);
+        let wrong_key = signed_claim_request(&state, &other_key, "claim-password").await;
+        let response = bootstrap_claim(State(state.clone()), Json(wrong_key)).await;
+        assert_eq!(response.status().as_u16(), 401);
+        assert_eq!(
+            read_json(response).await.get("error"),
+            Some(&json!("bootstrap_signature_invalid"))
+        );
+        assert!(state.ownership.is_unclaimed());
+
+        // An envelope write the store answers with an error.
+        let write_fails = signed_claim_request(&state, &signing_key, "claim-password").await;
+        let response = bootstrap_claim(State(state.clone()), Json(write_fails)).await;
+        assert_eq!(response.status().as_u16(), 500);
+        assert_eq!(
+            read_json(response).await.get("error"),
+            Some(&json!("claim_failed"))
+        );
+        assert!(state.ownership.is_unclaimed());
+        assert_eq!(api_server.kbs_resource(TEST_SEED_ENCRYPTED_KBS_PATH), None);
+
+        let body = claim_owner(&state, &signing_key, "claim-password").await;
+        assert_eq!(body.get("status"), Some(&json!("CLAIM_ACCEPTED")));
+        assert!(state.ownership.is_unlocked());
+    }
+
+    #[tokio::test]
+    async fn status_poll_keeps_an_in_flight_first_claim_reserved() {
+        let signal_dir = test_signal_dir("bootstrap-claim-status-poll");
+        mark_password_slots_unlocked(&signal_dir.path);
+
+        let signing_key = SigningKey::from_bytes(&[24u8; 32]);
+        let api_server = spawn_test_api_server(
+            owner_escrow_secret_json(None, None),
+            test_identity_claims(&bootstrap_owner_pubkey_hash(&signing_key)),
+            HashMap::new(),
+        )
+        .await;
+        let state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            api_server.base_url(),
+            Some(TEST_SEED_ENCRYPTED_KBS_PATH.to_string()),
+        );
+        initialize_ownership_state(&state).await;
+        let first = signed_claim_request(&state, &signing_key, "claim-password").await;
+        let second = signed_claim_request(&state, &signing_key, "claim-password").await;
+
+        let write_gate = api_server.hold_next_workload_put();
+        let first_task = tokio::spawn(bootstrap_claim(State(state.clone()), Json(first)));
+        write_gate.wait_entered().await;
+
+        let response = status(State(state.clone())).await;
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(
+            read_json(response).await.get("state"),
+            Some(&json!("unlocking"))
+        );
+        refresh_ownership_state(&state, true, kbs::FetchRetryBudget::Single)
+            .await
+            .expect("refresh during an in-flight claim");
+        assert!(state.ownership.is_unlocking());
+
+        let response = bootstrap_claim(State(state.clone()), Json(second)).await;
+        assert_eq!(response.status().as_u16(), 409);
+        assert_eq!(
+            read_json(response).await.get("error"),
+            Some(&json!("already_claimed"))
+        );
+        assert!(state.ownership.is_unlocking());
+        assert_eq!(api_server.kbs_resource(TEST_SEED_ENCRYPTED_KBS_PATH), None);
+
+        write_gate.open();
+        let response = first_task.await.expect("first claim task");
+        assert_eq!(response.status().as_u16(), 200);
+        assert_eq!(
+            read_json(response).await.get("status"),
+            Some(&json!("CLAIM_ACCEPTED"))
+        );
+        assert!(state.ownership.is_unlocked());
+    }
+
+    #[tokio::test]
+    async fn first_claim_answers_already_claimed_when_the_store_refuses_the_create() {
+        let signal_dir = test_signal_dir("bootstrap-claim-create-refused");
+        mark_password_slots_unlocked(&signal_dir.path);
+
+        let signing_key = SigningKey::from_bytes(&[25u8; 32]);
+        let mut workload_resource_status_sequences = HashMap::new();
+        workload_resource_status_sequences
+            .insert(format!("PUT {TEST_SEED_ENCRYPTED_KBS_PATH}"), vec![412]);
+        let api_server = spawn_test_api_server_with_all_sequences(
+            owner_escrow_secret_json(None, None),
+            test_identity_claims(&bootstrap_owner_pubkey_hash(&signing_key)),
+            HashMap::new(),
+            HashMap::new(),
+            workload_resource_status_sequences,
+        )
+        .await;
+        let state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            api_server.base_url(),
+            Some(TEST_SEED_ENCRYPTED_KBS_PATH.to_string()),
+        );
+        initialize_ownership_state(&state).await;
+
+        let request = signed_claim_request(&state, &signing_key, "claim-password").await;
+        let response = bootstrap_claim(State(state.clone()), Json(request)).await;
+        assert_eq!(response.status().as_u16(), 409);
+        let body = read_json(response).await;
+        assert_eq!(body.get("error"), Some(&json!("already_claimed")));
+        assert!(body.get("owner_seed_mnemonic").is_none());
+        assert!(state.ownership.is_locked());
+    }
+
+    #[tokio::test]
+    async fn refused_create_leaves_a_state_it_does_not_hold() {
+        let signal_dir = test_signal_dir("bootstrap-claim-create-refused-other-state");
+        mark_password_slots_unlocked(&signal_dir.path);
+
+        let signing_key = SigningKey::from_bytes(&[26u8; 32]);
+        let mut workload_resource_status_sequences = HashMap::new();
+        workload_resource_status_sequences
+            .insert(format!("PUT {TEST_SEED_ENCRYPTED_KBS_PATH}"), vec![412]);
+        let api_server = spawn_test_api_server_with_all_sequences(
+            owner_escrow_secret_json(None, None),
+            test_identity_claims(&bootstrap_owner_pubkey_hash(&signing_key)),
+            HashMap::new(),
+            HashMap::new(),
+            workload_resource_status_sequences,
+        )
+        .await;
+        let state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            api_server.base_url(),
+            Some(TEST_SEED_ENCRYPTED_KBS_PATH.to_string()),
+        );
+        initialize_ownership_state(&state).await;
+        let request = signed_claim_request(&state, &signing_key, "claim-password").await;
+
+        // While the request waits at its envelope write, the state moves
+        // on to unlocked.
+        let write_gate = api_server.hold_next_workload_put();
+        let task = tokio::spawn(bootstrap_claim(State(state.clone()), Json(request)));
+        write_gate.wait_entered().await;
+        state.ownership.set_unlocked();
+        write_gate.open();
+
+        let response = task.await.expect("claim task");
+        assert_eq!(response.status().as_u16(), 409);
+        let body = read_json(response).await;
+        assert_eq!(body.get("error"), Some(&json!("already_claimed")));
+        assert_eq!(body.pointer("/state/state"), Some(&json!("unlocked")));
+        assert!(state.ownership.is_unlocked());
+    }
+
+    #[tokio::test]
+    async fn first_claim_write_keeps_existing_owner_seed_material() {
+        let signal_dir = test_signal_dir("bootstrap-claim-create-only");
+        let existing = "existing-owner-seed-material".to_string();
+        let replacement = "replacement-envelope".to_string();
+
+        // kbs-resource: an existing envelope, or a legacy sealed copy alone.
+        for existing_path in [
+            TEST_SEED_ENCRYPTED_KBS_PATH,
+            "default/instance-test-01-owner/seed-sealed",
+        ] {
+            let mut resources = HashMap::new();
+            resources.insert(existing_path.to_string(), existing.clone());
+            let api_server =
+                spawn_test_api_server(owner_escrow_secret_json(None, None), json!({}), resources)
+                    .await;
+            let state = build_state_with_mode(
+                &signal_dir.path,
+                "password",
+                api_server.base_url(),
+                Some(TEST_SEED_ENCRYPTED_KBS_PATH.to_string()),
+            );
+            assert_eq!(
+                create_owner_seed_envelope(&state, replacement.as_bytes())
+                    .await
+                    .expect("kbs-resource create"),
+                EnvelopeCreate::AlreadyExists
+            );
+            assert_eq!(
+                api_server.kbs_resource(existing_path),
+                Some(existing.clone())
+            );
+        }
+
+        // kubernetes-secret.
+        let api_server = spawn_test_api_server(
+            owner_escrow_secret_json(Some(existing.as_bytes()), None),
+            json!({}),
+            HashMap::new(),
+        )
+        .await;
+        let token_file = test_temp_file("bootstrap-claim-create-only-token", "test-token");
+        let state = build_state_with_secret_backend(
+            &signal_dir.path,
+            "password",
+            api_server.base_url(),
+            &token_file.path,
+        );
+        let before = api_server.secret_json();
+        assert_eq!(
+            create_owner_seed_envelope(&state, replacement.as_bytes())
+                .await
+                .expect("kubernetes-secret create"),
+            EnvelopeCreate::AlreadyExists
+        );
+        assert_eq!(api_server.secret_json(), before);
+
+        // filesystem: the first create stores the envelope, the second
+        // leaves it as it is.
+        let escrow_dir = test_signal_dir("bootstrap-claim-create-only-escrow");
+        let mut state = state;
+        {
+            let config = Arc::get_mut(&mut state.config).expect("unique config arc");
+            config.owner_ciphertext_backend = "filesystem".to_string();
+            config.owner_escrow_dir = escrow_dir.path.display().to_string();
+        }
+        fs::write(escrow_dir.path.join("seed-encrypted.tmp"), b"other-writer")
+            .expect("write other temp file");
+        assert_eq!(
+            create_owner_seed_envelope(&state, existing.as_bytes())
+                .await
+                .expect("filesystem first create"),
+            EnvelopeCreate::Created
+        );
+        assert_eq!(
+            create_owner_seed_envelope(&state, replacement.as_bytes())
+                .await
+                .expect("filesystem second create"),
+            EnvelopeCreate::AlreadyExists
+        );
+        assert_eq!(
+            fs::read(escrow_dir.path.join("seed-encrypted")).expect("stored envelope"),
+            existing.as_bytes()
+        );
+        // Neither create used the shared temporary name of the replace
+        // path, and neither left a temporary file behind.
+        let mut names: Vec<String> = fs::read_dir(&escrow_dir.path)
+            .expect("list escrow dir")
+            .map(|entry| entry.expect("dir entry").file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["seed-encrypted", "seed-encrypted.tmp"]);
+        assert_eq!(
+            fs::read(escrow_dir.path.join("seed-encrypted.tmp")).expect("other temp file"),
+            b"other-writer"
+        );
+    }
+
     #[tokio::test]
     async fn change_password_rewraps_seed_without_rotating_owner_identity() {
         let signal_dir = test_signal_dir("change-password");
@@ -9699,6 +10146,46 @@ mod tests {
         /// Per-CDH-call script of (delay_ms, status), consumed in order;
         /// empty means the normal resource/sequence behavior.
         cdh_call_script: Arc<Mutex<Vec<(u64, u16)>>>,
+        /// While set, every AA token request waits at the gate.
+        aa_token_gate: Arc<Mutex<Option<TestGate>>>,
+        /// When set, the next workload-resource PUT waits at the gate before
+        /// it is applied.
+        workload_put_gate: Arc<Mutex<Option<TestGate>>>,
+    }
+
+    /// Holds a fake-server request until the test opens the gate.
+    #[derive(Clone)]
+    struct TestGate {
+        entered: Arc<tokio::sync::Semaphore>,
+        opened: Arc<tokio::sync::Semaphore>,
+    }
+
+    impl TestGate {
+        fn new() -> Self {
+            Self {
+                entered: Arc::new(tokio::sync::Semaphore::new(0)),
+                opened: Arc::new(tokio::sync::Semaphore::new(0)),
+            }
+        }
+
+        /// Server side: report arrival, then wait until the gate is open.
+        async fn pass(&self) {
+            self.entered.add_permits(1);
+            let _ = self.opened.acquire().await;
+        }
+
+        /// Test side: wait until one request has arrived at the gate.
+        async fn wait_entered(&self) {
+            self.entered
+                .acquire()
+                .await
+                .expect("test gate entered")
+                .forget();
+        }
+
+        fn open(&self) {
+            self.opened.close();
+        }
     }
 
     struct TestApiServer {
@@ -9710,11 +10197,28 @@ mod tests {
         cdh_status_sequences: Arc<Mutex<HashMap<String, Vec<u16>>>>,
         kbs_direct_status_sequences: Arc<Mutex<HashMap<String, Vec<u16>>>>,
         cdh_call_script: Arc<Mutex<Vec<(u64, u16)>>>,
+        aa_token_gate: Arc<Mutex<Option<TestGate>>>,
+        workload_put_gate: Arc<Mutex<Option<TestGate>>>,
     }
 
     impl TestApiServer {
         fn base_url(&self) -> String {
             format!("http://{}", self.addr)
+        }
+
+        fn hold_aa_token_requests(&self) -> TestGate {
+            let gate = TestGate::new();
+            *self.aa_token_gate.lock().expect("aa token gate lock") = Some(gate.clone());
+            gate
+        }
+
+        fn hold_next_workload_put(&self) -> TestGate {
+            let gate = TestGate::new();
+            *self
+                .workload_put_gate
+                .lock()
+                .expect("workload put gate lock") = Some(gate.clone());
+            gate
         }
 
         fn secret_json(&self) -> Value {
@@ -9948,6 +10452,14 @@ mod tests {
         headers: HeaderMap,
         body: Bytes,
     ) -> impl IntoResponse {
+        let gate = state
+            .workload_put_gate
+            .lock()
+            .expect("workload put gate lock")
+            .take();
+        if let Some(gate) = gate {
+            gate.pass().await;
+        }
         let is_create = headers.get("if-none-match").is_some();
         let body = if is_create {
             assert_header_value(&headers, "if-none-match", "*");
@@ -10038,6 +10550,14 @@ mod tests {
     }
 
     async fn test_aa_token_handler(AxumState(state): AxumState<TestApiState>) -> Json<Value> {
+        let gate = state
+            .aa_token_gate
+            .lock()
+            .expect("aa token gate lock")
+            .clone();
+        if let Some(gate) = gate {
+            gate.pass().await;
+        }
         Json(state.aa_token_response.clone())
     }
 
@@ -10116,6 +10636,8 @@ mod tests {
         let cdh_status_sequences = Arc::new(Mutex::new(cdh_status_sequences));
         let kbs_direct_status_sequences = Arc::new(Mutex::new(kbs_direct_status_sequences));
         let cdh_call_script = Arc::new(Mutex::new(Vec::new()));
+        let aa_token_gate = Arc::new(Mutex::new(None));
+        let workload_put_gate = Arc::new(Mutex::new(None));
         let state = TestApiState {
             aa_token_response: json!({ "token": jwt_for_claims(&aa_claims) }),
             aa_evidence_runtime_data: aa_evidence_runtime_data.clone(),
@@ -10127,6 +10649,8 @@ mod tests {
             )),
             kbs_direct_status_sequences: kbs_direct_status_sequences.clone(),
             cdh_call_script: cdh_call_script.clone(),
+            aa_token_gate: aa_token_gate.clone(),
+            workload_put_gate: workload_put_gate.clone(),
         };
         let router = Router::new()
             .route(
@@ -10160,6 +10684,8 @@ mod tests {
             cdh_status_sequences,
             kbs_direct_status_sequences,
             cdh_call_script,
+            aa_token_gate,
+            workload_put_gate,
         }
     }
 
@@ -10315,6 +10841,33 @@ mod tests {
             "bootstrap claim failed: {body}"
         );
         body
+    }
+
+    /// A claim request carrying a freshly issued challenge signed by
+    /// `signing_key`.
+    async fn signed_claim_request(
+        state: &AppState,
+        signing_key: &SigningKey,
+        password: &str,
+    ) -> BootstrapClaimRequest {
+        let challenge_body =
+            read_json(bootstrap_challenge(State(state.clone()), axum::body::Bytes::new()).await)
+                .await;
+        let challenge_b64 = challenge_body
+            .get("challenge")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("bootstrap challenge failed: {challenge_body}"));
+        let signature = signing_key.sign(
+            &BASE64_URL_SAFE_NO_PAD
+                .decode(challenge_b64.as_bytes())
+                .expect("decode challenge"),
+        );
+        BootstrapClaimRequest {
+            challenge: challenge_b64.to_string(),
+            bootstrap_pubkey: BASE64_URL_SAFE_NO_PAD.encode(signing_key.verifying_key().as_bytes()),
+            signature: BASE64_URL_SAFE_NO_PAD.encode(signature.to_bytes()),
+            password: Zeroizing::new(password.to_string()),
+        }
     }
 
     /// Mint a re-export-purpose challenge: the challenge endpoint must serve
