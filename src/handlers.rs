@@ -1076,16 +1076,15 @@ async fn load_owner_seed_material(
     }
 }
 
-async fn refresh_ownership_state(
+/// Read which owner seed material is stored, without touching the ownership
+/// state. `None` in a mode that keeps no owner seed.
+async fn observe_owner_seed(
     state: &AppState,
     force_refresh: bool,
     fetch_budget: kbs::FetchRetryBudget,
-) -> Result<OwnershipObservation, OwnershipError> {
+) -> Result<Option<OwnershipObservation>, OwnershipError> {
     if !(state.ownership.is_password_mode() || state.ownership.is_auto_unlock_mode()) {
-        return Ok(OwnershipObservation {
-            encrypted_present: false,
-            sealed_present: false,
-        });
+        return Ok(None);
     }
 
     if force_refresh && state.config.owner_ciphertext_backend == "kbs-resource" {
@@ -1094,12 +1093,29 @@ async fn refresh_ownership_state(
     }
 
     let material = load_owner_seed_material(state, fetch_budget).await?;
+    Ok(Some(OwnershipObservation {
+        encrypted_present: material.encrypted.is_some(),
+        sealed_present: material.sealed.is_some(),
+    }))
+}
+
+async fn refresh_ownership_state(
+    state: &AppState,
+    force_refresh: bool,
+    fetch_budget: kbs::FetchRetryBudget,
+) -> Result<OwnershipObservation, OwnershipError> {
+    let Some(observed) = observe_owner_seed(state, force_refresh, fetch_budget).await? else {
+        return Ok(OwnershipObservation {
+            encrypted_present: false,
+            sealed_present: false,
+        });
+    };
     // Auto-unlock is hard-disabled: a legacy sealed copy never engages an
     // unlock. Any owner material (password envelope or legacy seal) holds
     // the instance locked — a pod whose only seed material is an obsolete
     // seal must never present as claimable, so a fresh claim cannot
     // overwrite the only existing seed.
-    if material.encrypted.is_some() || material.sealed.is_some() {
+    if observed.encrypted_present || observed.sealed_present {
         state.ownership.set_locked();
     } else {
         // One decision under the ownership lock: an active unlock, recovery
@@ -1107,34 +1123,38 @@ async fn refresh_ownership_state(
         // visible; the in-flight operation owns the state transition.
         state.ownership.apply_no_owner_seed_observed();
     }
-    Ok(OwnershipObservation {
-        encrypted_present: material.encrypted.is_some(),
-        sealed_present: material.sealed.is_some(),
-    })
+    Ok(observed)
 }
 
 async fn maybe_refresh_unclaimed_state(state: &AppState) -> Option<Response> {
-    if !state.ownership.is_unclaimed() {
-        return None;
-    }
+    let generation = state.ownership.unclaimed_generation()?;
     // Status-poll budget: one attempt, no retry. A poll is cheap and the
     // next poll re-checks; transport failures are never failure-cached
     // (kbs.rs), so the next poll re-attempts immediately instead of being
     // served a stale 502. The bridged window belongs to the paths that
     // actually latch (startup, unlock/recovery, claim/write).
-    if let Err(err) = refresh_ownership_state(state, true, kbs::FetchRetryBudget::Single).await {
+    match observe_owner_seed(state, true, kbs::FetchRetryBudget::Single).await {
+        // What was read applies only to the unclaimed state the read
+        // started from: a claim that ran meanwhile owns the state now.
+        Ok(Some(observed)) => {
+            state.ownership.apply_unclaimed_refresh(
+                generation,
+                observed.encrypted_present || observed.sealed_present,
+            );
+            None
+        }
+        Ok(None) => None,
         // A refresh that cannot finish must not answer with a state claim,
         // but a transient dependency error (a Trustee roll) must not latch a
         // healthy unclaimed pod terminal either: report the failure for this
         // request and let the next poll re-check after the dependency
         // returns. Startup and claim/write paths keep their own fail-closed
         // budgets.
-        return Some(json_response(
+        Err(err) => Some(json_response(
             503,
             &json!({"error": "owner_seed_refresh_unavailable", "detail": err.to_string()}),
-        ));
+        )),
     }
-    None
 }
 
 async fn load_owner_seed_material_with_revalidation(
