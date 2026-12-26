@@ -412,6 +412,73 @@ impl OwnershipGuard {
         Ok(())
     }
 
+    /// Reserve the first ownership claim. Under one lock: `Unclaimed`
+    /// becomes this request's `Unlocking` reservation, so exactly one
+    /// first-claim request runs at a time; any other state returns `None`
+    /// and is left untouched. The returned generation identifies the
+    /// reservation for `release_first_claim`.
+    pub fn begin_first_claim(&self) -> Option<u64> {
+        let mut machine = self.machine.lock().expect("ownership lock poisoned");
+        if !matches!(machine.state, OwnershipState::Unclaimed) {
+            return None;
+        }
+        machine.unlock_generation += 1;
+        machine.state = OwnershipState::Unlocking;
+        machine.error = None;
+        Some(machine.unlock_generation)
+    }
+
+    /// Return a first-claim reservation to `Unclaimed` IF the machine still
+    /// holds the bare `Unlocking` reservation owned by `generation`. No-op
+    /// once the claim stored its envelope and moved the state on, or another
+    /// owner holds the state.
+    pub fn release_first_claim(&self, generation: u64) {
+        if let Ok(mut machine) = self.machine.lock() {
+            if matches!(machine.state, OwnershipState::Unlocking)
+                && machine.unlock_generation == generation
+            {
+                machine.state = OwnershipState::Unclaimed;
+                machine.error = None;
+            }
+        }
+    }
+
+    /// Move a first-claim reservation to `Locked` IF the machine still
+    /// holds the `Unlocking` reservation owned by `generation`. Returns
+    /// whether it did; any other state is left as it is.
+    pub fn lock_first_claim(&self, generation: u64) -> bool {
+        let mut machine = self.machine.lock().expect("ownership lock poisoned");
+        if !matches!(machine.state, OwnershipState::Unlocking)
+            || machine.unlock_generation != generation
+        {
+            return false;
+        }
+        machine.state = OwnershipState::Locked;
+        machine.error = None;
+        true
+    }
+
+    /// Apply an ownership refresh that saw no owner seed material, as one
+    /// decision under the lock: an `Unlocking` reservation is left alone
+    /// (the in-flight operation owns the transition), `Unclaimed` stays
+    /// `Unclaimed` and keeps its attempt window, and any other state
+    /// becomes `Unclaimed` with the attempt window cleared.
+    pub fn apply_no_owner_seed_observed(&self) {
+        if let Ok(mut machine) = self.machine.lock() {
+            match machine.state {
+                OwnershipState::Unlocking => {}
+                OwnershipState::Unclaimed => {
+                    machine.error = None;
+                }
+                _ => {
+                    machine.state = OwnershipState::Unclaimed;
+                    machine.error = None;
+                    machine.attempts.clear();
+                }
+            }
+        }
+    }
+
     /// Atomically claim the post-refresh state for a recovery flow that
     /// owns `generation`. Under one lock: a `Locked` result of our refresh
     /// becomes THIS request's unlock reservation (prearmed semantics — the
@@ -1237,6 +1304,39 @@ mod tests {
             guard.begin_unlock_attempt(),
             Err(OwnershipError::RateLimited)
         );
+    }
+
+    #[test]
+    fn refresh_without_owner_seed_keeps_a_first_claim_reservation() {
+        let guard = OwnershipGuard::new("password".to_string());
+
+        // Locked with nothing stored becomes unclaimed, attempts cleared.
+        guard.begin_secret_operation_attempt().unwrap();
+        guard.apply_no_owner_seed_observed();
+        assert!(guard.is_unclaimed());
+        assert_eq!(guard.machine.lock().unwrap().attempts.len(), 0);
+
+        // Unclaimed stays unclaimed and keeps its attempt window.
+        guard.begin_secret_operation_attempt().unwrap();
+        guard.apply_no_owner_seed_observed();
+        assert!(guard.is_unclaimed());
+        assert_eq!(guard.machine.lock().unwrap().attempts.len(), 1);
+
+        // A first-claim reservation is left in place.
+        let generation = guard.begin_first_claim().expect("reservation");
+        guard.apply_no_owner_seed_observed();
+        assert!(guard.is_unlocking());
+        assert_eq!(guard.begin_first_claim(), None);
+        assert_eq!(guard.machine.lock().unwrap().attempts.len(), 1);
+
+        // Only the reservation's own generation moves it to locked.
+        assert!(!guard.lock_first_claim(generation + 1));
+        assert!(guard.is_unlocking());
+        assert!(guard.lock_first_claim(generation));
+        assert!(guard.is_locked());
+        guard.set_unlocked();
+        assert!(!guard.lock_first_claim(generation));
+        assert!(guard.is_unlocked());
     }
 
     #[test]
