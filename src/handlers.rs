@@ -3197,21 +3197,6 @@ pub async fn bootstrap_claim(
         return json_response(400, &json!({"error": "password_required"}));
     }
 
-    // Overlapping first-claim requests are answered one at a time: the
-    // request that takes the reservation runs, any other gets 409. The
-    // reservation is released if this request ends before its envelope is
-    // stored, so a failed attempt leaves the instance claimable.
-    let Some(generation) = state.ownership.begin_first_claim() else {
-        return json_response(
-            409,
-            &json!({"error": "already_claimed", "state": state.ownership.state_json()}),
-        );
-    };
-    let _reservation = FirstClaimReservation {
-        ownership: state.ownership.clone(),
-        generation,
-    };
-
     let challenge_ok =
         consume_bootstrap_challenge(&state, &payload.challenge, BootstrapChallengePurpose::Claim);
     if !challenge_ok {
@@ -3240,6 +3225,23 @@ pub async fn bootstrap_claim(
             &json!({"error": "bootstrap_signature_invalid", "detail": err.to_string()}),
         );
     }
+
+    // Overlapping first-claim requests are answered one at a time: the
+    // request that takes the reservation runs, any other gets 409. Only a
+    // request whose challenge and signature have been checked takes it, so
+    // one that fails those checks never holds it. The reservation is
+    // released if this request ends before its envelope is stored, so a
+    // failed attempt leaves the instance claimable.
+    let Some(generation) = state.ownership.begin_first_claim() else {
+        return json_response(
+            409,
+            &json!({"error": "already_claimed", "state": state.ownership.state_json()}),
+        );
+    };
+    let _reservation = FirstClaimReservation {
+        ownership: state.ownership.clone(),
+        generation,
+    };
 
     let mut password = take_secret_bytes(&mut payload.password);
     let wrap_key = match state
@@ -7752,6 +7754,49 @@ mod tests {
         assert_eq!(first_body.get("status"), Some(&json!("CLAIM_ACCEPTED")));
         assert_eq!(second_body.get("error"), Some(&json!("already_claimed")));
         assert!(second_body.get("owner_seed_mnemonic").is_none());
+        assert!(state.ownership.is_unlocked());
+    }
+
+    #[tokio::test]
+    async fn first_claim_reservation_is_taken_only_after_the_signature_check() {
+        let signal_dir = test_signal_dir("bootstrap-claim-unverified");
+        mark_password_slots_unlocked(&signal_dir.path);
+
+        let signing_key = SigningKey::from_bytes(&[21u8; 32]);
+        let other_key = SigningKey::from_bytes(&[22u8; 32]);
+        let api_server = spawn_test_api_server(
+            owner_escrow_secret_json(None, None),
+            test_identity_claims(&bootstrap_owner_pubkey_hash(&signing_key)),
+            HashMap::new(),
+        )
+        .await;
+        let state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            api_server.base_url(),
+            Some(TEST_SEED_ENCRYPTED_KBS_PATH.to_string()),
+        );
+        initialize_ownership_state(&state).await;
+        let unverified = signed_claim_request(&state, &other_key, "claim-password").await;
+        let owner = signed_claim_request(&state, &signing_key, "claim-password").await;
+
+        // A request signed by another key is held at its identity fetch.
+        state.aa_token_cache.write().await.invalidate();
+        let identity_gate = api_server.hold_aa_token_requests();
+        let unverified_task = tokio::spawn(bootstrap_claim(State(state.clone()), Json(unverified)));
+        identity_gate.wait_entered().await;
+        assert!(
+            state.ownership.is_unclaimed(),
+            "a request that is not verified yet holds no reservation"
+        );
+
+        identity_gate.open();
+        let unverified_response = unverified_task.await.expect("unverified claim task");
+        assert_eq!(unverified_response.status().as_u16(), 401);
+        assert!(state.ownership.is_unclaimed());
+
+        let owner_response = bootstrap_claim(State(state.clone()), Json(owner)).await;
+        assert_eq!(owner_response.status().as_u16(), 200);
         assert!(state.ownership.is_unlocked());
     }
 
