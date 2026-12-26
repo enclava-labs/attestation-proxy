@@ -3596,10 +3596,21 @@ pub async fn change_password(
     json_response(200, &json!({"status": "password_changed"}))
 }
 
+/// POST /recover, POST /.well-known/confidential/recover.
+///
+/// The recovery runs as its own task, so it reaches its final ownership state
+/// when the handler future is dropped on client disconnect. Once init has the
+/// owner seed, the earlier state can no longer be restored.
 pub async fn recover(
     State(state): State<AppState>,
-    Json(mut payload): Json<RecoverRequest>,
+    Json(payload): Json<RecoverRequest>,
 ) -> Response {
+    tokio::spawn(run_recovery(state, payload))
+        .await
+        .unwrap_or_else(|_| json_response(500, &json!({"error": "recover_failed"})))
+}
+
+async fn run_recovery(state: AppState, mut payload: RecoverRequest) -> Response {
     if payload.new_password.trim().is_empty() || payload.mnemonic.trim().is_empty() {
         return json_response(400, &json!({"error": "mnemonic_and_password_required"}));
     }
@@ -9054,6 +9065,105 @@ mod tests {
             *decrypt_owner_seed_with_password(&state, encrypted.as_bytes(), "recovered-password"),
             owner_seed
         );
+    }
+
+    /// Runs `recover` as its own task, drops it while the request is held at
+    /// the init reply (no envelope) or at the envelope write (stored
+    /// envelope), then lets the held peer answer.
+    async fn drop_recover_mid_flight(stored_envelope: bool) {
+        let signal_dir = test_signal_dir("recover-dropped");
+        let owner_seed = [0x37; 32];
+        let mut resources = HashMap::new();
+        if stored_envelope {
+            resources.insert(
+                TEST_SEED_ENCRYPTED_KBS_PATH.to_string(),
+                owner_seed_envelope_json(owner_seed, "initial-password", "instance-test-01"),
+            );
+        }
+        let api_server =
+            spawn_test_api_server(owner_escrow_secret_json(None, None), json!({}), resources).await;
+        let socket_path = signal_dir.path.join("init.sock");
+        let ready_path = signal_dir.path.join("init-ready");
+        let listener = tokio::net::UnixListener::bind(&socket_path).expect("bind init socket");
+        let ready_for_task = ready_path.clone();
+        let (seed_received_tx, seed_received) = tokio::sync::oneshot::channel();
+        let (reply, reply_rx) = tokio::sync::oneshot::channel::<()>();
+        let socket_task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.expect("accept init socket");
+            let mut reader = TokioBufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("read request");
+            seed_received_tx.send(()).expect("report seed received");
+            reply_rx.await.expect("release reply");
+            tokio::fs::write(ready_for_task, "ready\n")
+                .await
+                .expect("mark init ready");
+            // The write fails if the request closed the socket.
+            let _ = reader.get_mut().write_all(b"OK\n").await;
+        });
+        let mut state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            api_server.base_url(),
+            Some(TEST_SEED_ENCRYPTED_KBS_PATH.to_string()),
+        );
+        {
+            let config = Arc::get_mut(&mut state.config).expect("unique config arc");
+            config.enclava_init_unlock_socket = socket_path.display().to_string();
+            config.enclava_init_ready_file = ready_path.display().to_string();
+        }
+        if stored_envelope {
+            state.ownership.set_locked();
+        } else {
+            state.ownership.set_unclaimed();
+        }
+        let request = RecoverRequest {
+            mnemonic: Zeroizing::new(state.ownership.owner_seed_mnemonic(&owner_seed).unwrap()),
+            new_password: Zeroizing::new("recovered-password".to_string()),
+        };
+        let write_gate = stored_envelope.then(|| api_server.hold_next_workload_put());
+
+        let request_task = tokio::spawn(recover(State(state.clone()), Json(request)));
+        seed_received.await.expect("seed received");
+        let mut reply = Some(reply);
+        if let Some(gate) = &write_gate {
+            reply.take().unwrap().send(()).expect("release init reply");
+            gate.wait_entered().await;
+        }
+        assert_eq!(state.ownership.state_json()["state"], "unlocking");
+
+        request_task.abort();
+        assert!(request_task.await.expect_err("dropped").is_cancelled());
+
+        if let Some(reply) = reply {
+            reply.send(()).expect("release init reply");
+        }
+        if let Some(gate) = &write_gate {
+            gate.open();
+        }
+        socket_task.await.expect("socket task");
+
+        assert_eq!(
+            wait_for_ownership_state(&state, "unlocked").await["state"],
+            "unlocked"
+        );
+        let encrypted = api_server
+            .kbs_resource(TEST_SEED_ENCRYPTED_KBS_PATH)
+            .expect("stored owner seed resource");
+        assert_eq!(
+            *decrypt_owner_seed_with_password(&state, encrypted.as_bytes(), "recovered-password"),
+            owner_seed
+        );
+    }
+
+    #[tokio::test]
+    async fn recover_dropped_awaiting_init_still_completes() {
+        drop_recover_mid_flight(false).await;
+    }
+
+    #[tokio::test]
+    async fn recover_dropped_during_envelope_write_still_completes() {
+        drop_recover_mid_flight(true).await;
     }
 
     #[tokio::test]
