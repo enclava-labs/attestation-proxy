@@ -361,7 +361,6 @@ impl OwnershipGuard {
         }
 
         machine.attempts.push_back(now);
-        machine.error = None;
         Ok(())
     }
 
@@ -486,15 +485,34 @@ impl OwnershipGuard {
         true
     }
 
+    /// Apply an ownership refresh that saw owner seed material, as one
+    /// decision under the lock: an `Unlocking` reservation and an error
+    /// that is not re-probeable are left alone, any other state becomes
+    /// `Locked`.
+    pub fn apply_owner_seed_observed(&self) {
+        if let Ok(mut machine) = self.machine.lock() {
+            match machine.state {
+                OwnershipState::Unlocking => {}
+                OwnershipState::Error if !machine.error_reprobeable => {}
+                _ => {
+                    machine.state = OwnershipState::Locked;
+                    machine.error = None;
+                }
+            }
+        }
+    }
+
     /// Apply an ownership refresh that saw no owner seed material, as one
-    /// decision under the lock: an `Unlocking` reservation is left alone
-    /// (the in-flight operation owns the transition), `Unclaimed` stays
-    /// `Unclaimed` and keeps its attempt window, and any other state
-    /// becomes `Unclaimed` with the attempt window cleared.
+    /// decision under the lock: an `Unlocking` reservation (the in-flight
+    /// operation owns the transition) and an error that is not re-probeable
+    /// are left alone, `Unclaimed` stays `Unclaimed` and keeps its attempt
+    /// window, and any other state becomes `Unclaimed` with the attempt
+    /// window cleared.
     pub fn apply_no_owner_seed_observed(&self) {
         if let Ok(mut machine) = self.machine.lock() {
             match machine.state {
                 OwnershipState::Unlocking => {}
+                OwnershipState::Error if !machine.error_reprobeable => {}
                 OwnershipState::Unclaimed => {
                     machine.error = None;
                 }
@@ -508,13 +526,14 @@ impl OwnershipGuard {
     }
 
     /// Atomically claim the post-refresh state for a recovery flow that
-    /// owns `generation`. Under one lock: a `Locked` result of our refresh
-    /// becomes THIS request's unlock reservation (prearmed semantics — the
-    /// recovery probe already charged the budget); our own preserved bare
-    /// `Unlocking` reservation resolves to the unlock reservation or, when
-    /// the seed is gone, the claimable `Unclaimed` transition; a state now
-    /// owned by someone else (a concurrent request's unlock reservation or
-    /// a completed unlock) is reported as `Conflict` and never clobbered.
+    /// owns `generation`. Under one lock: when our refresh saw owner seed
+    /// material, a `Locked` state or our own preserved reservation becomes
+    /// THIS request's unlock reservation (prearmed semantics — the
+    /// recovery probe already charged the budget); when the seed is gone,
+    /// our own preserved bare `Unlocking` reservation becomes the claimable
+    /// `Unclaimed` state. A state now owned by someone else (a concurrent
+    /// request's unlock reservation or a completed unlock) is reported as
+    /// `Conflict` and never clobbered.
     pub fn claim_recovered_state(
         &self,
         generation: u64,
@@ -523,8 +542,10 @@ impl OwnershipGuard {
         let mut machine = self.machine.lock().expect("ownership lock poisoned");
         // A legacy seal still proves ownership; it must never reopen claim.
         if observation.encrypted_present || observation.sealed_present {
+            let own_reservation = matches!(machine.state, OwnershipState::Unlocking)
+                && machine.unlock_generation == generation;
             match machine.state {
-                OwnershipState::Locked => {
+                state if own_reservation || matches!(state, OwnershipState::Locked) => {
                     machine.unlock_generation += 1;
                     machine.state = OwnershipState::Unlocking;
                     machine.error = None;
