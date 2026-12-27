@@ -1116,11 +1116,11 @@ async fn refresh_ownership_state(
     // seal must never present as claimable, so a fresh claim cannot
     // overwrite the only existing seed.
     if observed.encrypted_present || observed.sealed_present {
-        state.ownership.set_locked();
+        state.ownership.apply_owner_seed_observed();
     } else {
-        // One decision under the ownership lock: an active unlock, recovery
-        // or first-claim reservation is preserved while no envelope is
-        // visible; the in-flight operation owns the state transition.
+        // Either way, one decision under the ownership lock: an active
+        // unlock, recovery or first-claim reservation and a restart-required
+        // error are preserved.
         state.ownership.apply_no_owner_seed_observed();
     }
     Ok(observed)
@@ -2683,6 +2683,15 @@ async fn unlock_owner_seed_via_init_socket(
         return Ok(None);
     }
 
+    hand_owner_seed_to_init(state, owner_seed, timeout).await
+}
+
+/// Send `owner_seed` to init and report success only once init accepts it.
+async fn hand_owner_seed_to_init(
+    state: &AppState,
+    owner_seed: &[u8; 32],
+    timeout: std::time::Duration,
+) -> Result<Option<String>, OwnershipError> {
     request_owner_seed_unlock(state, owner_seed, timeout).await?;
     state.ownership.set_unlocked();
     spawn_enclava_init_ready_watch(state.clone(), timeout);
@@ -3182,18 +3191,24 @@ pub async fn bootstrap_challenge(
     )
 }
 
-/// Returns a first claim's reservation to `Unclaimed` when the request ends
-/// (an error response, or the handler future dropped on client disconnect)
-/// before its envelope is stored. Once the claim moved the state on, the
-/// drop is a no-op.
+/// Ends a first claim's reservation when the request ends without a
+/// completed init handoff (an error response, or the handler future dropped
+/// on client disconnect): back to `Unclaimed` before the envelope is stored,
+/// `Locked` afterwards. Once the claim moved the state on, the drop is a
+/// no-op.
 struct FirstClaimReservation {
     ownership: std::sync::Arc<crate::ownership::OwnershipGuard>,
     generation: u64,
+    envelope_stored: bool,
 }
 
 impl Drop for FirstClaimReservation {
     fn drop(&mut self) {
-        self.ownership.release_first_claim(self.generation);
+        if self.envelope_stored {
+            self.ownership.lock_first_claim(self.generation);
+        } else {
+            self.ownership.release_first_claim(self.generation);
+        }
     }
 }
 
@@ -3249,18 +3264,19 @@ pub async fn bootstrap_claim(
     // Overlapping first-claim requests are answered one at a time: the
     // request that takes the reservation runs, any other gets 409. Only a
     // request whose challenge and signature have been checked takes it, so
-    // one that fails those checks never holds it. The reservation is
-    // released if this request ends before its envelope is stored, so a
-    // failed attempt leaves the instance claimable.
+    // one that fails those checks never holds it. It is kept until init has
+    // the owner seed. If this request ends before its envelope is stored,
+    // the instance stays claimable; afterwards it is locked.
     let Some(generation) = state.ownership.begin_first_claim() else {
         return json_response(
             409,
             &json!({"error": "already_claimed", "state": state.ownership.state_json()}),
         );
     };
-    let _reservation = FirstClaimReservation {
+    let mut reservation = FirstClaimReservation {
         ownership: state.ownership.clone(),
         generation,
+        envelope_stored: false,
     };
 
     let mut password = take_secret_bytes(&mut payload.password);
@@ -3295,6 +3311,27 @@ pub async fn bootstrap_claim(
         }
     };
 
+    // A ready init already runs on a seed, which cannot be this newly
+    // generated one: store nothing.
+    let init_socket = !state.config.enclava_init_unlock_socket.trim().is_empty();
+    if init_socket {
+        match enclava_init_ready_file_is_ready(&state).await {
+            Ok(false) => {}
+            Ok(true) => {
+                return json_response(
+                    409,
+                    &json!({"error": "claim_failed", "detail": "enclava_init_already_ready"}),
+                );
+            }
+            Err(err) => {
+                return json_response(
+                    500,
+                    &json!({"error": "claim_failed", "detail": err.to_string()}),
+                );
+            }
+        }
+    }
+
     match create_owner_seed_envelope(&state, &encrypted).await {
         Ok(EnvelopeCreate::Created) => {}
         Ok(EnvelopeCreate::AlreadyExists) => {
@@ -3314,9 +3351,17 @@ pub async fn bootstrap_claim(
             );
         }
     }
-    state.ownership.set_locked();
+    reservation.envelope_stored = true;
 
-    match unlock_owner_seed_material(&state, &owner_seed).await {
+    // Over the init socket, always send this seed: a ready file alone does
+    // not say that init accepted it.
+    let handoff = if init_socket {
+        let timeout = std::time::Duration::from_secs(unlock_poll_timeout_seconds());
+        hand_owner_seed_to_init(&state, &owner_seed, timeout).await
+    } else {
+        unlock_owner_seed_material(&state, &owner_seed).await
+    };
+    match handoff {
         Ok(warning) => {
             let mnemonic = state
                 .ownership
@@ -3348,10 +3393,10 @@ pub async fn bootstrap_claim(
             )
         }
         Err(err) => {
-            state.ownership.set_ownership_error(&err);
+            state.ownership.lock_first_claim(generation);
             json_response(
                 500,
-                &json!({"error": "claim_failed", "detail": err.to_string(), "state": "error"}),
+                &json!({"error": "claim_failed", "detail": err.to_string(), "state": "locked"}),
             )
         }
     }
@@ -7949,6 +7994,223 @@ mod tests {
             Some(&json!("CLAIM_ACCEPTED"))
         );
         assert!(state.ownership.is_unlocked());
+    }
+
+    /// A claim-ready instance whose init is a socket the test answers.
+    async fn claim_state_with_init_socket(
+        signal_dir: &std::path::Path,
+        signing_key: &SigningKey,
+    ) -> (AppState, TestApiServer, tokio::net::UnixListener) {
+        let api_server = spawn_test_api_server(
+            owner_escrow_secret_json(None, None),
+            test_identity_claims(&bootstrap_owner_pubkey_hash(signing_key)),
+            HashMap::new(),
+        )
+        .await;
+        let mut state = build_state_with_mode(
+            signal_dir,
+            "password",
+            api_server.base_url(),
+            Some(TEST_SEED_ENCRYPTED_KBS_PATH.to_string()),
+        );
+        let socket_path = signal_dir.join("init.sock");
+        let listener = tokio::net::UnixListener::bind(&socket_path).expect("bind init socket");
+        {
+            let config = Arc::get_mut(&mut state.config).expect("unique config arc");
+            config.enclava_init_unlock_socket = socket_path.display().to_string();
+            config.enclava_init_ready_file = signal_dir.join("init-ready").display().to_string();
+        }
+        initialize_ownership_state(&state).await;
+        (state, api_server, listener)
+    }
+
+    #[tokio::test]
+    async fn first_claim_stays_reserved_until_init_has_its_seed() {
+        let signal_dir = test_signal_dir("bootstrap-claim-handoff");
+        let signing_key = SigningKey::from_bytes(&[27u8; 32]);
+        let (state, _api_server, listener) =
+            claim_state_with_init_socket(&signal_dir.path, &signing_key).await;
+        let request = signed_claim_request(&state, &signing_key, "claim-password").await;
+
+        // The envelope is stored and init has not answered yet.
+        let claim = tokio::spawn(bootstrap_claim(State(state.clone()), Json(request)));
+        let (stream, _) = listener.accept().await.expect("accept init socket");
+        let mut reader = TokioBufReader::new(stream);
+        let mut line = String::new();
+        reader.read_line(&mut line).await.expect("read request");
+
+        let response = unlock(
+            State(state.clone()),
+            Json(UnlockRequest {
+                password: Zeroizing::new("claim-password".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), 409);
+        assert_eq!(
+            read_json(response).await,
+            json!({"error": "not_locked", "state": "unlocking"})
+        );
+        // The step of `/recover` that takes the state; the handler's password
+        // KDF before it would outlast the test build's init timeout.
+        assert_eq!(
+            verify_owner_seed_for_recovery(&state, &[0x41; 32], false).await,
+            Ok(false)
+        );
+        assert!(state.ownership.is_unlocking());
+
+        reader.get_mut().write_all(b"OK\n").await.expect("reply OK");
+        let response = claim.await.expect("claim task");
+        assert_eq!(response.status().as_u16(), 200);
+        let seed: [u8; 32] = BASE64_URL_SAFE_NO_PAD
+            .decode(line.trim_end().strip_prefix("owner-seed-v1:").unwrap())
+            .expect("decode seed")
+            .try_into()
+            .expect("seed length");
+        assert_eq!(
+            read_json(response).await["owner_seed_mnemonic"],
+            json!(state.ownership.owner_seed_mnemonic(&seed).unwrap())
+        );
+        assert!(state.ownership.is_unlocked());
+    }
+
+    #[tokio::test]
+    async fn first_claim_ending_after_the_write_leaves_the_instance_locked() {
+        for dropped in [false, true] {
+            let signal_dir = test_signal_dir("bootstrap-claim-handoff-ends");
+            let signing_key = SigningKey::from_bytes(&[28u8; 32]);
+            let (state, api_server, listener) =
+                claim_state_with_init_socket(&signal_dir.path, &signing_key).await;
+            let request = signed_claim_request(&state, &signing_key, "claim-password").await;
+
+            let claim = tokio::spawn(bootstrap_claim(State(state.clone()), Json(request)));
+            let (stream, _) = listener.accept().await.expect("accept init socket");
+            let mut reader = TokioBufReader::new(stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.expect("read request");
+            if dropped {
+                claim.abort();
+                assert!(claim.await.expect_err("dropped").is_cancelled());
+            } else {
+                reader
+                    .get_mut()
+                    .write_all(b"ERR luks_open_failed\n")
+                    .await
+                    .expect("reply ERR");
+                let response = claim.await.expect("claim task");
+                assert_eq!(response.status().as_u16(), 500);
+                let body = read_json(response).await;
+                assert_eq!(body["state"], "locked");
+                assert!(body.get("owner_seed_mnemonic").is_none());
+            }
+
+            assert!(state.ownership.is_locked());
+            assert!(api_server
+                .kbs_resource(TEST_SEED_ENCRYPTED_KBS_PATH)
+                .is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn first_claim_with_a_ready_init_stores_nothing() {
+        let signal_dir = test_signal_dir("bootstrap-claim-init-ready");
+        let signing_key = SigningKey::from_bytes(&[29u8; 32]);
+        let (state, api_server, _listener) =
+            claim_state_with_init_socket(&signal_dir.path, &signing_key).await;
+        fs::write(signal_dir.path.join("init-ready"), "ready\n").expect("mark init ready");
+
+        let request = signed_claim_request(&state, &signing_key, "claim-password").await;
+        let response = bootstrap_claim(State(state.clone()), Json(request)).await;
+        assert_eq!(response.status().as_u16(), 409);
+        assert_eq!(
+            read_json(response).await,
+            json!({"error": "claim_failed", "detail": "enclava_init_already_ready"})
+        );
+        assert!(state.ownership.is_unclaimed());
+        assert_eq!(api_server.kbs_resource(TEST_SEED_ENCRYPTED_KBS_PATH), None);
+    }
+
+    fn change_password_request() -> ChangePasswordRequest {
+        ChangePasswordRequest {
+            old_password: Zeroizing::new("old-password".to_string()),
+            new_password: Zeroizing::new("new-password".to_string()),
+        }
+    }
+
+    #[tokio::test]
+    async fn revalidation_keeps_a_restart_required_error() {
+        for reason in [
+            "recovery_persistence_requires_restart",
+            "recovery_verification_ambiguous_restart_required",
+        ] {
+            let signal_dir = test_signal_dir("revalidation-terminal-error");
+            // With and without stored material that triggers the refresh.
+            for sealed in [false, true] {
+                let mut resources = HashMap::new();
+                if sealed {
+                    resources.insert(
+                        "default/instance-test-01-owner/seed-sealed".to_string(),
+                        "legacy-sealed".to_string(),
+                    );
+                }
+                let api_server = spawn_test_api_server(
+                    owner_escrow_secret_json(None, None),
+                    json!({}),
+                    resources,
+                )
+                .await;
+                let state = build_state_with_mode(
+                    &signal_dir.path,
+                    "password",
+                    api_server.base_url(),
+                    Some(TEST_SEED_ENCRYPTED_KBS_PATH.to_string()),
+                );
+                state.ownership.set_error(reason);
+                let mnemonic = state.ownership.owner_seed_mnemonic(&[0x42; 32]).unwrap();
+
+                let response = recover(
+                    State(state.clone()),
+                    Json(RecoverRequest {
+                        mnemonic: Zeroizing::new(mnemonic),
+                        new_password: Zeroizing::new("recovered-password".to_string()),
+                    }),
+                )
+                .await;
+                assert_eq!(response.status().as_u16(), 409);
+                change_password(State(state.clone()), Json(change_password_request())).await;
+
+                let body = state.ownership.state_json();
+                assert_eq!(body["state"], "error", "sealed={sealed}");
+                assert_eq!(body["error"], reason, "sealed={sealed}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn revalidation_keeps_another_requests_reservation_on_sealed_only_material() {
+        let signal_dir = test_signal_dir("revalidation-sealed-reservation");
+        let mut resources = HashMap::new();
+        resources.insert(
+            "default/instance-test-01-owner/seed-sealed".to_string(),
+            "legacy-sealed".to_string(),
+        );
+        let api_server =
+            spawn_test_api_server(owner_escrow_secret_json(None, None), json!({}), resources).await;
+        let state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            api_server.base_url(),
+            Some(TEST_SEED_ENCRYPTED_KBS_PATH.to_string()),
+        );
+        state.ownership.set_locked();
+        state
+            .ownership
+            .begin_recovery_verification()
+            .expect("reserve recovery");
+
+        change_password(State(state.clone()), Json(change_password_request())).await;
+
+        assert_eq!(state.ownership.state_json()["state"], "unlocking");
     }
 
     #[tokio::test]
