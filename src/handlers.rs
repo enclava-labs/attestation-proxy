@@ -3393,10 +3393,12 @@ pub async fn bootstrap_claim(
             )
         }
         Err(err) => {
-            state.ownership.lock_first_claim(generation);
+            // The reservation is still this request's, so the error cannot
+            // replace another request's state.
+            state.ownership.set_ownership_error(&err);
             json_response(
                 500,
-                &json!({"error": "claim_failed", "detail": err.to_string(), "state": "locked"}),
+                &json!({"error": "claim_failed", "detail": err.to_string(), "state": "error"}),
             )
         }
     }
@@ -8075,7 +8077,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn first_claim_ending_after_the_write_leaves_the_instance_locked() {
+    async fn first_claim_ending_after_the_write_is_never_claimable_again() {
         for dropped in [false, true] {
             let signal_dir = test_signal_dir("bootstrap-claim-handoff-ends");
             let signing_key = SigningKey::from_bytes(&[28u8; 32]);
@@ -8100,11 +8102,13 @@ mod tests {
                 let response = claim.await.expect("claim task");
                 assert_eq!(response.status().as_u16(), 500);
                 let body = read_json(response).await;
-                assert_eq!(body["state"], "locked");
+                assert_eq!(body["state"], "error");
                 assert!(body.get("owner_seed_mnemonic").is_none());
             }
 
-            assert!(state.ownership.is_locked());
+            // A refused handoff keeps its error; a dropped request is locked.
+            let expected = if dropped { "locked" } else { "error" };
+            assert_eq!(state.ownership.state_json()["state"], expected);
             assert!(api_server
                 .kbs_resource(TEST_SEED_ENCRYPTED_KBS_PATH)
                 .is_some());
