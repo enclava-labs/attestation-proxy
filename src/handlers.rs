@@ -1076,16 +1076,15 @@ async fn load_owner_seed_material(
     }
 }
 
-async fn refresh_ownership_state(
+/// Read which owner seed material is stored, without touching the ownership
+/// state. `None` in a mode that keeps no owner seed.
+async fn observe_owner_seed(
     state: &AppState,
     force_refresh: bool,
     fetch_budget: kbs::FetchRetryBudget,
-) -> Result<OwnershipObservation, OwnershipError> {
+) -> Result<Option<OwnershipObservation>, OwnershipError> {
     if !(state.ownership.is_password_mode() || state.ownership.is_auto_unlock_mode()) {
-        return Ok(OwnershipObservation {
-            encrypted_present: false,
-            sealed_present: false,
-        });
+        return Ok(None);
     }
 
     if force_refresh && state.config.owner_ciphertext_backend == "kbs-resource" {
@@ -1094,12 +1093,29 @@ async fn refresh_ownership_state(
     }
 
     let material = load_owner_seed_material(state, fetch_budget).await?;
+    Ok(Some(OwnershipObservation {
+        encrypted_present: material.encrypted.is_some(),
+        sealed_present: material.sealed.is_some(),
+    }))
+}
+
+async fn refresh_ownership_state(
+    state: &AppState,
+    force_refresh: bool,
+    fetch_budget: kbs::FetchRetryBudget,
+) -> Result<OwnershipObservation, OwnershipError> {
+    let Some(observed) = observe_owner_seed(state, force_refresh, fetch_budget).await? else {
+        return Ok(OwnershipObservation {
+            encrypted_present: false,
+            sealed_present: false,
+        });
+    };
     // Auto-unlock is hard-disabled: a legacy sealed copy never engages an
     // unlock. Any owner material (password envelope or legacy seal) holds
     // the instance locked — a pod whose only seed material is an obsolete
     // seal must never present as claimable, so a fresh claim cannot
     // overwrite the only existing seed.
-    if material.encrypted.is_some() || material.sealed.is_some() {
+    if observed.encrypted_present || observed.sealed_present {
         state.ownership.set_locked();
     } else {
         // One decision under the ownership lock: an active unlock, recovery
@@ -1107,34 +1123,38 @@ async fn refresh_ownership_state(
         // visible; the in-flight operation owns the state transition.
         state.ownership.apply_no_owner_seed_observed();
     }
-    Ok(OwnershipObservation {
-        encrypted_present: material.encrypted.is_some(),
-        sealed_present: material.sealed.is_some(),
-    })
+    Ok(observed)
 }
 
 async fn maybe_refresh_unclaimed_state(state: &AppState) -> Option<Response> {
-    if !state.ownership.is_unclaimed() {
-        return None;
-    }
+    let generation = state.ownership.unclaimed_generation()?;
     // Status-poll budget: one attempt, no retry. A poll is cheap and the
     // next poll re-checks; transport failures are never failure-cached
     // (kbs.rs), so the next poll re-attempts immediately instead of being
     // served a stale 502. The bridged window belongs to the paths that
     // actually latch (startup, unlock/recovery, claim/write).
-    if let Err(err) = refresh_ownership_state(state, true, kbs::FetchRetryBudget::Single).await {
+    match observe_owner_seed(state, true, kbs::FetchRetryBudget::Single).await {
+        // What was read applies only to the unclaimed state the read
+        // started from: a claim that ran meanwhile owns the state now.
+        Ok(Some(observed)) => {
+            state.ownership.apply_unclaimed_refresh(
+                generation,
+                observed.encrypted_present || observed.sealed_present,
+            );
+            None
+        }
+        Ok(None) => None,
         // A refresh that cannot finish must not answer with a state claim,
         // but a transient dependency error (a Trustee roll) must not latch a
         // healthy unclaimed pod terminal either: report the failure for this
         // request and let the next poll re-check after the dependency
         // returns. Startup and claim/write paths keep their own fail-closed
         // budgets.
-        return Some(json_response(
+        Err(err) => Some(json_response(
             503,
             &json!({"error": "owner_seed_refresh_unavailable", "detail": err.to_string()}),
-        ));
+        )),
     }
-    None
 }
 
 async fn load_owner_seed_material_with_revalidation(
@@ -3197,21 +3217,6 @@ pub async fn bootstrap_claim(
         return json_response(400, &json!({"error": "password_required"}));
     }
 
-    // Overlapping first-claim requests are answered one at a time: the
-    // request that takes the reservation runs, any other gets 409. The
-    // reservation is released if this request ends before its envelope is
-    // stored, so a failed attempt leaves the instance claimable.
-    let Some(generation) = state.ownership.begin_first_claim() else {
-        return json_response(
-            409,
-            &json!({"error": "already_claimed", "state": state.ownership.state_json()}),
-        );
-    };
-    let _reservation = FirstClaimReservation {
-        ownership: state.ownership.clone(),
-        generation,
-    };
-
     let challenge_ok =
         consume_bootstrap_challenge(&state, &payload.challenge, BootstrapChallengePurpose::Claim);
     if !challenge_ok {
@@ -3240,6 +3245,23 @@ pub async fn bootstrap_claim(
             &json!({"error": "bootstrap_signature_invalid", "detail": err.to_string()}),
         );
     }
+
+    // Overlapping first-claim requests are answered one at a time: the
+    // request that takes the reservation runs, any other gets 409. Only a
+    // request whose challenge and signature have been checked takes it, so
+    // one that fails those checks never holds it. The reservation is
+    // released if this request ends before its envelope is stored, so a
+    // failed attempt leaves the instance claimable.
+    let Some(generation) = state.ownership.begin_first_claim() else {
+        return json_response(
+            409,
+            &json!({"error": "already_claimed", "state": state.ownership.state_json()}),
+        );
+    };
+    let _reservation = FirstClaimReservation {
+        ownership: state.ownership.clone(),
+        generation,
+    };
 
     let mut password = take_secret_bytes(&mut payload.password);
     let wrap_key = match state
@@ -7763,6 +7785,49 @@ mod tests {
         assert_eq!(first_body.get("status"), Some(&json!("CLAIM_ACCEPTED")));
         assert_eq!(second_body.get("error"), Some(&json!("already_claimed")));
         assert!(second_body.get("owner_seed_mnemonic").is_none());
+        assert!(state.ownership.is_unlocked());
+    }
+
+    #[tokio::test]
+    async fn first_claim_reservation_is_taken_only_after_the_signature_check() {
+        let signal_dir = test_signal_dir("bootstrap-claim-unverified");
+        mark_password_slots_unlocked(&signal_dir.path);
+
+        let signing_key = SigningKey::from_bytes(&[21u8; 32]);
+        let other_key = SigningKey::from_bytes(&[22u8; 32]);
+        let api_server = spawn_test_api_server(
+            owner_escrow_secret_json(None, None),
+            test_identity_claims(&bootstrap_owner_pubkey_hash(&signing_key)),
+            HashMap::new(),
+        )
+        .await;
+        let state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            api_server.base_url(),
+            Some(TEST_SEED_ENCRYPTED_KBS_PATH.to_string()),
+        );
+        initialize_ownership_state(&state).await;
+        let unverified = signed_claim_request(&state, &other_key, "claim-password").await;
+        let owner = signed_claim_request(&state, &signing_key, "claim-password").await;
+
+        // A request signed by another key is held at its identity fetch.
+        state.aa_token_cache.write().await.invalidate();
+        let identity_gate = api_server.hold_aa_token_requests();
+        let unverified_task = tokio::spawn(bootstrap_claim(State(state.clone()), Json(unverified)));
+        identity_gate.wait_entered().await;
+        assert!(
+            state.ownership.is_unclaimed(),
+            "a request that is not verified yet holds no reservation"
+        );
+
+        identity_gate.open();
+        let unverified_response = unverified_task.await.expect("unverified claim task");
+        assert_eq!(unverified_response.status().as_u16(), 401);
+        assert!(state.ownership.is_unclaimed());
+
+        let owner_response = bootstrap_claim(State(state.clone()), Json(owner)).await;
+        assert_eq!(owner_response.status().as_u16(), 200);
         assert!(state.ownership.is_unlocked());
     }
 

@@ -458,6 +458,34 @@ impl OwnershipGuard {
         true
     }
 
+    /// The generation of the `Unclaimed` state, for a refresh that is to
+    /// apply its result to that state only. `None` in any other state.
+    pub fn unclaimed_generation(&self) -> Option<u64> {
+        let machine = self.machine.lock().ok()?;
+        matches!(machine.state, OwnershipState::Unclaimed).then_some(machine.unlock_generation)
+    }
+
+    /// Apply a refresh that started from `Unclaimed` at `generation`, as
+    /// one decision under the lock. Only that same state takes the result:
+    /// stored owner seed material makes it `Locked`, none leaves it
+    /// `Unclaimed`. A state a claim has reserved or moved on since is left
+    /// as it is. Returns whether the result was applied.
+    pub fn apply_unclaimed_refresh(&self, generation: u64, owner_seed_present: bool) -> bool {
+        let Ok(mut machine) = self.machine.lock() else {
+            return false;
+        };
+        if !matches!(machine.state, OwnershipState::Unclaimed)
+            || machine.unlock_generation != generation
+        {
+            return false;
+        }
+        if owner_seed_present {
+            machine.state = OwnershipState::Locked;
+        }
+        machine.error = None;
+        true
+    }
+
     /// Apply an ownership refresh that saw no owner seed material, as one
     /// decision under the lock: an `Unlocking` reservation is left alone
     /// (the in-flight operation owns the transition), `Unclaimed` stays
@@ -1304,6 +1332,42 @@ mod tests {
             guard.begin_unlock_attempt(),
             Err(OwnershipError::RateLimited)
         );
+    }
+
+    #[test]
+    fn unclaimed_refresh_applies_only_to_the_state_it_started_from() {
+        let guard = OwnershipGuard::new("password".to_string());
+        guard.set_unclaimed();
+
+        // Nothing stored: still unclaimed. Something stored: locked.
+        let generation = guard.unclaimed_generation().expect("unclaimed");
+        assert!(guard.apply_unclaimed_refresh(generation, false));
+        assert!(guard.is_unclaimed());
+        assert!(guard.apply_unclaimed_refresh(generation, true));
+        assert!(guard.is_locked());
+        assert_eq!(guard.unclaimed_generation(), None);
+
+        // A claim that ran while the refresh was reading keeps its state,
+        // reserved or finished, whatever the refresh saw.
+        guard.set_unclaimed();
+        let stale = guard.unclaimed_generation().expect("unclaimed");
+        let claim = guard.begin_first_claim().expect("reservation");
+        assert!(!guard.apply_unclaimed_refresh(stale, true));
+        assert!(!guard.apply_unclaimed_refresh(stale, false));
+        assert!(guard.is_unlocking());
+        assert!(guard.lock_first_claim(claim));
+        guard.set_unlocked();
+        assert!(!guard.apply_unclaimed_refresh(stale, true));
+        assert!(!guard.apply_unclaimed_refresh(stale, false));
+        assert!(guard.is_unlocked());
+
+        // So does the state a failed claim released.
+        guard.set_unclaimed();
+        let stale = guard.unclaimed_generation().expect("unclaimed");
+        let claim = guard.begin_first_claim().expect("reservation");
+        guard.release_first_claim(claim);
+        assert!(!guard.apply_unclaimed_refresh(stale, true));
+        assert!(guard.is_unclaimed());
     }
 
     #[test]
