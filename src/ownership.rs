@@ -175,6 +175,19 @@ pub enum OwnershipState {
     Error,
 }
 
+/// What `begin_teardown` decided under the machine lock: a teardown may run
+/// (newly latched, or an earlier latch this process still holds) or must be
+/// refused because a live owner flow owns the state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TeardownStart {
+    /// This call took the latch; a failure may clear it again.
+    NewlyLatched,
+    /// The latch was already set (a CAP retry); this call never clears it.
+    AlreadyLatched,
+    /// A claim, recovery or unlock owns the state: refuse with 423.
+    Refused,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum OwnershipError {
     #[error("rate_limited")]
@@ -342,6 +355,10 @@ pub struct OwnershipGuard {
     mode: OwnershipMode,
     signal_dir: PathBuf,
     machine: Mutex<OwnershipMachine>,
+    /// Serializes teardown calls end to end: one in-flight DELETE pair at a
+    /// time, held from before `begin_teardown` until the response is built,
+    /// so two calls can never interleave their KBS deletes and latch writes.
+    teardown_serial: tokio::sync::Mutex<()>,
 }
 
 impl OwnershipGuard {
@@ -395,7 +412,14 @@ impl OwnershipGuard {
                 unlock_generation: 0,
                 torn_down: false,
             }),
+            teardown_serial: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// The teardown serializer; the handler holds it from before
+    /// `begin_teardown` until the response is built.
+    pub fn teardown_serial(&self) -> &tokio::sync::Mutex<()> {
+        &self.teardown_serial
     }
 
     pub fn begin_unlock_attempt(&self) -> Result<(), OwnershipError> {
@@ -666,6 +690,22 @@ impl OwnershipGuard {
         }
     }
 
+    /// `set_unlocked` for a watcher that resolved a specific `Unlocking`
+    /// reservation (the init-ready watch spawned by the request that took it):
+    /// the transition applies only while that reservation is still the
+    /// current one, so a late-ready signal cannot overwrite a state a later
+    /// claim, recovery or unlock has since taken.
+    pub fn set_unlocked_if_generation(&self, generation: u64) {
+        if let Ok(mut machine) = self.machine.lock() {
+            if matches!(machine.state, OwnershipState::Unlocking)
+                && machine.unlock_generation == generation
+            {
+                machine.state = OwnershipState::Unlocked;
+                machine.error = None;
+            }
+        }
+    }
+
     pub fn set_error(&self, error: impl Into<String>) {
         if let Ok(mut machine) = self.machine.lock() {
             machine.state = OwnershipState::Error;
@@ -684,28 +724,30 @@ impl OwnershipGuard {
         }
     }
 
-    /// Latch teardown under the machine lock. True when teardown may run:
-    /// already latched (a CAP retry), or the state is `Unclaimed`/`Unlocked`
-    /// — both mean no in-flight claim, recovery or unlock owns a write.
-    /// `Locked`/`Unlocking`/`Error` stay false so a live owner flow is never
-    /// fenced out.
-    pub fn begin_teardown(&self) -> bool {
+    /// Latch teardown under the machine lock. `NewlyLatched` when this call
+    /// took the latch from `Unclaimed`/`Unlocked` — both mean no in-flight
+    /// claim, recovery or unlock owns a write — `AlreadyLatched` when an
+    /// earlier call's latch still stands (a CAP retry), and `Refused` for
+    /// `Locked`/`Unlocking`/`Error`, so a live owner flow is never fenced
+    /// out.
+    pub fn begin_teardown(&self) -> TeardownStart {
         let mut machine = self.machine.lock().expect("ownership lock poisoned");
         if machine.torn_down {
-            return true;
+            return TeardownStart::AlreadyLatched;
         }
         if !matches!(
             machine.state,
             OwnershipState::Unclaimed | OwnershipState::Unlocked
         ) {
-            return false;
+            return TeardownStart::Refused;
         }
         machine.torn_down = true;
-        true
+        TeardownStart::NewlyLatched
     }
 
     /// Release the teardown latch after a failed teardown so a transient KBS
-    /// error does not wedge a still-running app.
+    /// error does not wedge a still-running app. Only the call that took the
+    /// latch may clear it.
     pub fn clear_teardown(&self) {
         if let Ok(mut machine) = self.machine.lock() {
             machine.torn_down = false;
@@ -1263,6 +1305,14 @@ impl OwnershipGuard {
         matches!(self.current_state(), OwnershipState::Unlocking)
     }
 
+    /// The generation of the live `Unlocking` reservation, if any. Used by
+    /// the init-ready watcher to scope its completion to the reservation
+    /// that spawned it.
+    pub fn current_unlock_generation(&self) -> Option<u64> {
+        let machine = self.machine.lock().ok()?;
+        matches!(machine.state, OwnershipState::Unlocking).then_some(machine.unlock_generation)
+    }
+
     pub fn is_locked(&self) -> bool {
         matches!(self.current_state(), OwnershipState::Locked)
     }
@@ -1509,16 +1559,16 @@ mod tests {
         // Teardown latches only from Unclaimed/Unlocked: a live owner flow
         // is never fenced out.
         guard.set_locked();
-        assert!(!guard.begin_teardown());
+        assert_eq!(guard.begin_teardown(), TeardownStart::Refused);
         guard.set_unlocking();
-        assert!(!guard.begin_teardown());
+        assert_eq!(guard.begin_teardown(), TeardownStart::Refused);
         guard.set_error("handoff_failed");
-        assert!(!guard.begin_teardown());
+        assert_eq!(guard.begin_teardown(), TeardownStart::Refused);
 
         guard.set_unclaimed();
-        assert!(guard.begin_teardown());
+        assert_eq!(guard.begin_teardown(), TeardownStart::NewlyLatched);
         // Idempotent: a CAP retry re-enters the same latch.
-        assert!(guard.begin_teardown());
+        assert_eq!(guard.begin_teardown(), TeardownStart::AlreadyLatched);
         assert_eq!(guard.begin_first_claim(), None);
         assert_eq!(
             guard.begin_recovery_verification(),
@@ -1536,6 +1586,18 @@ mod tests {
         guard.clear_teardown();
         guard.set_unclaimed();
         assert!(guard.begin_first_claim().is_some());
+    }
+
+    #[test]
+    fn recovery_from_error_is_refused_while_torn_down() {
+        let guard = OwnershipGuard::new("password".to_string());
+        guard.set_unlocked();
+        assert_eq!(guard.begin_teardown(), TeardownStart::NewlyLatched);
+        guard.set_error("owner_seed_unavailable: kbs unreachable");
+        assert_eq!(
+            guard.begin_recovery_from_error(),
+            Err(OwnershipError::TornDown)
+        );
     }
 
     #[test]
