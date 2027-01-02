@@ -1254,7 +1254,8 @@ async fn apply_kbs_owner_seed_update(
                 // pre-read and the write is the same "no envelope" answer the
                 // pre-read gives, not an opaque store failure.
                 Err(OwnershipError::Store(detail))
-                    if previous.is_some() && detail == "kbs_workload_put_non_200:404:" =>
+                    if previous.is_some()
+                        && detail.starts_with("kbs_workload_put_non_200:412:") =>
                 {
                     Err(OwnershipError::OwnerSeedUnavailable(
                         "owner_seed_envelope_missing".to_string(),
@@ -3416,17 +3417,14 @@ pub async fn bootstrap_claim(
         }
     }
 
-    // The envelope counts as possibly stored only once the create's own
-    // PUT has been issued: a PUT whose outcome is unknown (timeout, dropped
-    // future) may still have landed, and only `Locked` — never `Unclaimed` —
-    // is safe then. A failure before the PUT is sent (the KBS pre-read, the
-    // bearer token or the receipt) provably wrote nothing, so the
-    // reservation returns to `Unclaimed` on drop. `/unlock`'s revalidation
-    // returns a truly absent seed to `Unclaimed`.
+    // The envelope counts as possibly stored from the moment the create is
+    // started: a request dropped while its PUT is in flight may still have
+    // written, and only `Locked` is safe then. An error return that provably
+    // wrote nothing resets it below. `/unlock`'s revalidation returns a
+    // truly absent seed to `Unclaimed`.
+    reservation.envelope_stored = true;
     match create_owner_seed_envelope(&state, &encrypted).await {
-        Ok(EnvelopeCreate::Created) => {
-            reservation.envelope_stored = true;
-        }
+        Ok(EnvelopeCreate::Created) => {}
         Ok(EnvelopeCreate::AlreadyExists) => {
             // Owner seed material is already stored: a first claim never
             // replaces it. Only this request's own reservation becomes
@@ -3442,10 +3440,11 @@ pub async fn bootstrap_claim(
             // may have stored the envelope; every earlier stage (pre-read,
             // token, receipt) wrote nothing. Other backends treat any create
             // error as possibly stored, as before.
-            if state.config.owner_ciphertext_backend != "kbs-resource" {
-                reservation.envelope_stored = true;
-            } else if let OwnershipError::Store(detail) = &err {
-                reservation.envelope_stored = detail.starts_with("kbs_workload_put_");
+            if state.config.owner_ciphertext_backend == "kbs-resource" {
+                reservation.envelope_stored = matches!(
+                    &err,
+                    OwnershipError::Store(detail) if detail.starts_with("kbs_workload_put_")
+                );
             }
             return json_response(
                 500,
@@ -8106,6 +8105,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn first_claim_dropped_during_the_write_ends_locked() {
+        let signal_dir = test_signal_dir("bootstrap-claim-dropped-in-write");
+        mark_password_slots_unlocked(&signal_dir.path);
+
+        let signing_key = SigningKey::from_bytes(&[24u8; 32]);
+        let api_server = spawn_test_api_server(
+            owner_escrow_secret_json(None, None),
+            test_identity_claims(&bootstrap_owner_pubkey_hash(&signing_key)),
+            HashMap::new(),
+        )
+        .await;
+        let state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            api_server.base_url(),
+            Some(TEST_SEED_ENCRYPTED_KBS_PATH.to_string()),
+        );
+        initialize_ownership_state(&state).await;
+        let request = signed_claim_request(&state, &signing_key, "claim-password").await;
+
+        let write_gate = api_server.hold_next_workload_put();
+        let claim = tokio::spawn(bootstrap_claim(State(state.clone()), Json(request)));
+        write_gate.wait_entered().await;
+        claim.abort();
+        assert!(claim.await.expect_err("aborted claim").is_cancelled());
+
+        assert_eq!(
+            state.ownership.state_json().get("state"),
+            Some(&json!("locked"))
+        );
+        write_gate.open();
+    }
+
+    #[tokio::test]
     async fn status_poll_keeps_an_in_flight_first_claim_reserved() {
         let signal_dir = test_signal_dir("bootstrap-claim-status-poll");
         mark_password_slots_unlocked(&signal_dir.path);
@@ -11225,11 +11258,15 @@ mod tests {
             .lock()
             .expect("kbs resource lock poisoned")
             .contains_key(&path);
-        // A conditional replace of an absent resource is a 404 upstream;
-        // answer it instead of the precondition assert so tests can drive
-        // the envelope-vanished-mid-write path.
+        // A conditional replace of an absent resource is refused upstream
+        // with a precondition failure; answer it instead of the assert so
+        // tests can drive the envelope-vanished-mid-write path.
         if !is_create && !resource_exists {
-            return (StatusCode::NOT_FOUND, Json(json!({"error": "not_found"}))).into_response();
+            return (
+                StatusCode::PRECONDITION_FAILED,
+                Json(json!({"error": "precondition_failed"})),
+            )
+                .into_response();
         }
         assert_ne!(
             is_create, resource_exists,
