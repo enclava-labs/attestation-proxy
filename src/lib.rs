@@ -3,6 +3,7 @@ pub mod config;
 pub mod config_store;
 pub mod escrow;
 pub mod generation_fence;
+pub mod guest_resources;
 pub mod handlers;
 pub mod jwt;
 pub mod kbs;
