@@ -572,6 +572,61 @@ mod main {
 
             assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
         }
+        #[tokio::test]
+        async fn teardown_paths_pass_the_gate_only_when_unclaimed() {
+            // The ownership gate lets the two teardown paths through in
+            // `Unclaimed` (an unclaimed guest holds no owner seed) and keeps
+            // them gated in every other manual-unlock state. The request
+            // reaches the handler only when the gate passes; there it fails
+            // JWT auth, which is how "passed the gate" is observed here.
+            for path in ["/teardown", "/.well-known/confidential/teardown"] {
+                // Unclaimed: the gate passes, so the request reaches the
+                // handler and is refused for its missing teardown token.
+                let state = test_state();
+                state.ownership.set_unclaimed();
+                let response = super::super::http_router(state)
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(path)
+                            .body(Body::empty())
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::UNAUTHORIZED,
+                    "{path} must pass the gate while unclaimed"
+                );
+
+                // Locked/Unlocking/Error: the gate refuses with 423 before
+                // any handler or token check runs.
+                for set_state in ["locked", "unlocking", "error"] {
+                    let state = test_state();
+                    match set_state {
+                        "locked" => state.ownership.set_locked(),
+                        "unlocking" => state.ownership.set_unlocking(),
+                        _ => state.ownership.set_error("handoff_failed"),
+                    }
+                    let response = super::super::http_router(state)
+                        .oneshot(
+                            Request::builder()
+                                .method("POST")
+                                .uri(path)
+                                .body(Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(
+                        response.status(),
+                        StatusCode::from_u16(423).unwrap(),
+                        "{path} must stay gated while {set_state}"
+                    );
+                }
+            }
+        }
 
         #[tokio::test]
         async fn tee_logs_route_proxies_encrypted_frames_and_query() {

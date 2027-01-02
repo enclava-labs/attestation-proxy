@@ -131,6 +131,15 @@ pub struct ChangePasswordRequest {
 pub struct RecoverRequest {
     pub mnemonic: Zeroizing<String>,
     pub new_password: Zeroizing<String>,
+    /// Bootstrap-key proof, required only when no owner-seed envelope
+    /// exists: the same challenge + signature `bootstrap/claim` verifies.
+    /// Optional so an existing-envelope recovery keeps its request shape.
+    #[serde(default)]
+    pub challenge: Option<String>,
+    #[serde(default)]
+    pub bootstrap_pubkey: Option<String>,
+    #[serde(default)]
+    pub signature: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -1012,6 +1021,48 @@ fn validate_bootstrap_signature(
         .map_err(|_| OwnershipError::Envelope("bootstrap_signature_mismatch".to_string()))
 }
 
+/// The claim-time bootstrap proof shared by `bootstrap/claim`,
+/// `bootstrap/mnemonic` and an envelope-less `/recover`: consume the
+/// single-use challenge for `purpose`, resolve the pinned bootstrap key
+/// hash from the attested identity, then verify the signature over the
+/// challenge. `Err` carries the response the caller must return.
+async fn verify_bootstrap_proof(
+    state: &AppState,
+    challenge: &str,
+    bootstrap_pubkey: &str,
+    signature: &str,
+    purpose: BootstrapChallengePurpose,
+) -> Result<(), Response> {
+    let challenge_ok = consume_bootstrap_challenge(state, challenge, purpose);
+    if !challenge_ok {
+        return Err(json_response(
+            400,
+            &json!({"error": "bootstrap_challenge_invalid"}),
+        ));
+    }
+
+    let identity = fetch_ownership_identity(state).await;
+    let expected_hash = match identity.bootstrap_owner_pubkey_hash {
+        Some(hash) => hash,
+        None => {
+            return Err(json_response(
+                409,
+                &json!({"error": "bootstrap_owner_pubkey_hash_missing", "claims_error": identity.claims_error}),
+            ))
+        }
+    };
+
+    if let Err(err) =
+        validate_bootstrap_signature(challenge, bootstrap_pubkey, signature, &expected_hash)
+    {
+        return Err(json_response(
+            401,
+            &json!({"error": "bootstrap_signature_invalid", "detail": err.to_string()}),
+        ));
+    }
+    Ok(())
+}
+
 async fn load_owner_seed_material(
     state: &AppState,
     fetch_budget: kbs::FetchRetryBudget,
@@ -1175,6 +1226,7 @@ async fn apply_kbs_owner_seed_update(
     resource_path: &str,
     update: EscrowValueUpdate<'_>,
     previous: Option<&[u8]>,
+    replace_only: bool,
 ) -> Result<bool, OwnershipError> {
     match update {
         EscrowValueUpdate::Keep => Ok(false),
@@ -1186,13 +1238,31 @@ async fn apply_kbs_owner_seed_update(
             Ok(true)
         }
         EscrowValueUpdate::Set(bytes) => {
+            if previous.is_none() && replace_only {
+                return Err(OwnershipError::OwnerSeedUnavailable(
+                    "owner_seed_envelope_missing".to_string(),
+                ));
+            }
             let mode = if previous.is_some() {
                 kbs::WorkloadResourceWriteMode::Replace
             } else {
                 kbs::WorkloadResourceWriteMode::Create
             };
-            kbs::put_kbs_workload_resource(state, resource_path, bytes, mode).await?;
-            Ok(true)
+            match kbs::put_kbs_workload_resource(state, resource_path, bytes, mode).await {
+                Ok(()) => Ok(true),
+                // A conditional replace whose resource vanished between the
+                // pre-read and the write is the same "no envelope" answer the
+                // pre-read gives, not an opaque store failure.
+                Err(OwnershipError::Store(detail))
+                    if previous.is_some()
+                        && detail.starts_with("kbs_workload_put_non_200:412:") =>
+                {
+                    Err(OwnershipError::OwnerSeedUnavailable(
+                        "owner_seed_envelope_missing".to_string(),
+                    ))
+                }
+                Err(err) => Err(err),
+            }
         }
     }
 }
@@ -1258,10 +1328,15 @@ async fn restore_kbs_owner_seed_resource(
     }
 }
 
+/// `replace_only` applies to the encrypted seed on the KBS backend: a `Set`
+/// that finds no existing envelope refuses instead of creating one, so a
+/// rewrap can never resurrect a seed a teardown erased. Other backends and
+/// the sealed leg keep create-if-absent semantics.
 async fn update_owner_seed_material(
     state: &AppState,
     encrypted: EscrowValueUpdate<'_>,
     sealed: EscrowValueUpdate<'_>,
+    replace_only: bool,
 ) -> Result<(), OwnershipError> {
     match state.config.owner_ciphertext_backend.as_str() {
         "filesystem" => {
@@ -1277,6 +1352,7 @@ async fn update_owner_seed_material(
                 &state.config.owner_seed_encrypted_kbs_path,
                 encrypted,
                 previous.encrypted.as_deref(),
+                replace_only,
             )
             .await?;
 
@@ -1285,6 +1361,7 @@ async fn update_owner_seed_material(
                 &state.config.owner_seed_sealed_kbs_path,
                 sealed,
                 previous.sealed.as_deref(),
+                false,
             )
             .await
             {
@@ -2455,6 +2532,14 @@ pub async fn unlock(
                     .to_string();
                 json_response(409, &json!({"error": "not_locked", "state": current_state}))
             }
+            OwnershipError::TornDown => json_response(
+                423,
+                &json!({
+                    "error": "locked",
+                    "state": "locked",
+                    "message": "Pod is locked. POST /unlock with password to proceed.",
+                }),
+            ),
             _ => json_response(
                 500,
                 &json!({"error": "unlock_failed", "detail": err.to_string(), "state": "error"}),
@@ -2693,8 +2778,12 @@ async fn hand_owner_seed_to_init(
     timeout: std::time::Duration,
 ) -> Result<Option<String>, OwnershipError> {
     request_owner_seed_unlock(state, owner_seed, timeout).await?;
+    // Scope the ready watch to THIS reservation: a later claim, recovery or
+    // unlock bumps `unlock_generation`, so the watcher's completion cannot
+    // overwrite a reservation that has since been taken.
+    let generation = state.ownership.current_unlock_generation();
     state.ownership.set_unlocked();
-    spawn_enclava_init_ready_watch(state.clone(), timeout);
+    spawn_enclava_init_ready_watch(state.clone(), timeout, generation);
     Ok(None)
 }
 
@@ -2830,7 +2919,11 @@ async fn enclava_init_ready_file_is_ready(state: &AppState) -> Result<bool, Owne
     }
 }
 
-fn spawn_enclava_init_ready_watch(state: AppState, timeout: std::time::Duration) {
+fn spawn_enclava_init_ready_watch(
+    state: AppState,
+    timeout: std::time::Duration,
+    generation: Option<u64>,
+) {
     let ready_file = state.config.enclava_init_ready_file.trim();
     let error_file = state.config.enclava_init_error_file.trim();
     if ready_file.is_empty() && error_file.is_empty() {
@@ -2839,7 +2932,16 @@ fn spawn_enclava_init_ready_watch(state: AppState, timeout: std::time::Duration)
 
     tokio::spawn(async move {
         match wait_for_enclava_init_ready(&state, timeout).await {
-            Ok(()) => state.ownership.set_unlocked(),
+            // Re-affirm unlocked only while the reservation that spawned this
+            // watch still owns the state; a later claim or unlock has a newer
+            // generation and must not be overwritten.
+            Ok(()) => {
+                if let Some(generation) = generation {
+                    state.ownership.set_unlocked_if_generation(generation);
+                } else {
+                    state.ownership.set_unlocked();
+                }
+            }
             Err(err) => state.ownership.set_error(err.to_string()),
         }
     });
@@ -3232,33 +3334,16 @@ pub async fn bootstrap_claim(
         return json_response(400, &json!({"error": "password_required"}));
     }
 
-    let challenge_ok =
-        consume_bootstrap_challenge(&state, &payload.challenge, BootstrapChallengePurpose::Claim);
-    if !challenge_ok {
-        return json_response(400, &json!({"error": "bootstrap_challenge_invalid"}));
-    }
-
-    let identity = fetch_ownership_identity(&state).await;
-    let expected_hash = match identity.bootstrap_owner_pubkey_hash {
-        Some(hash) => hash,
-        None => {
-            return json_response(
-                409,
-                &json!({"error": "bootstrap_owner_pubkey_hash_missing", "claims_error": identity.claims_error}),
-            )
-        }
-    };
-
-    if let Err(err) = validate_bootstrap_signature(
+    if let Err(response) = verify_bootstrap_proof(
+        &state,
         &payload.challenge,
         &payload.bootstrap_pubkey,
         &payload.signature,
-        &expected_hash,
-    ) {
-        return json_response(
-            401,
-            &json!({"error": "bootstrap_signature_invalid", "detail": err.to_string()}),
-        );
+        BootstrapChallengePurpose::Claim,
+    )
+    .await
+    {
+        return response;
     }
 
     // Overlapping first-claim requests are answered one at a time: the
@@ -3332,6 +3417,12 @@ pub async fn bootstrap_claim(
         }
     }
 
+    // The envelope counts as possibly stored from the moment the create is
+    // started: a request dropped while its PUT is in flight may still have
+    // written, and only `Locked` is safe then. An error return that provably
+    // wrote nothing resets it below. `/unlock`'s revalidation returns a
+    // truly absent seed to `Unclaimed`.
+    reservation.envelope_stored = true;
     match create_owner_seed_envelope(&state, &encrypted).await {
         Ok(EnvelopeCreate::Created) => {}
         Ok(EnvelopeCreate::AlreadyExists) => {
@@ -3345,13 +3436,22 @@ pub async fn bootstrap_claim(
             );
         }
         Err(err) => {
+            // On the KBS backend only the PUT's own errors (`kbs_workload_put_`)
+            // may have stored the envelope; every earlier stage (pre-read,
+            // token, receipt) wrote nothing. Other backends treat any create
+            // error as possibly stored, as before.
+            if state.config.owner_ciphertext_backend == "kbs-resource" {
+                reservation.envelope_stored = matches!(
+                    &err,
+                    OwnershipError::Store(detail) if detail.starts_with("kbs_workload_put_")
+                );
+            }
             return json_response(
                 500,
                 &json!({"error": "claim_failed", "detail": err.to_string()}),
             );
         }
     }
-    reservation.envelope_stored = true;
 
     // Over the init socket, always send this seed: a ready file alone does
     // not say that init accepted it.
@@ -3441,36 +3541,16 @@ pub async fn bootstrap_mnemonic_export(
         return json_response(400, &json!({"error": "password_required"}));
     }
 
-    let challenge_ok = consume_bootstrap_challenge(
+    if let Err(response) = verify_bootstrap_proof(
         &state,
-        &payload.challenge,
-        BootstrapChallengePurpose::ExportMnemonic,
-    );
-    if !challenge_ok {
-        return json_response(400, &json!({"error": "bootstrap_challenge_invalid"}));
-    }
-
-    let identity = fetch_ownership_identity(&state).await;
-    let expected_hash = match identity.bootstrap_owner_pubkey_hash {
-        Some(hash) => hash,
-        None => {
-            return json_response(
-                409,
-                &json!({"error": "bootstrap_owner_pubkey_hash_missing", "claims_error": identity.claims_error}),
-            );
-        }
-    };
-
-    if let Err(err) = validate_bootstrap_signature(
         &payload.challenge,
         &payload.bootstrap_pubkey,
         &payload.signature,
-        &expected_hash,
-    ) {
-        return json_response(
-            401,
-            &json!({"error": "bootstrap_signature_invalid", "detail": err.to_string()}),
-        );
+        BootstrapChallengePurpose::ExportMnemonic,
+    )
+    .await
+    {
+        return response;
     }
 
     if let Some(refresh_failed) = maybe_refresh_unclaimed_state(&state).await {
@@ -3641,9 +3721,18 @@ pub async fn change_password(
         &state,
         EscrowValueUpdate::Set(&encrypted),
         EscrowValueUpdate::Keep,
+        true,
     )
     .await
     {
+        // The envelope was erased between the load above and this write (a
+        // completed teardown): the rewrap has nothing to replace, so refuse
+        // with the same missing-seed answer the load gives.
+        if let OwnershipError::OwnerSeedUnavailable(detail) = &err {
+            if detail == "owner_seed_envelope_missing" {
+                return json_response(409, &json!({"error": "unclaimed", "state": "unclaimed"}));
+            }
+        }
         return json_response(
             500,
             &json!({"error": "change_password_failed", "detail": err.to_string()}),
@@ -3703,7 +3792,12 @@ async fn run_recovery(state: AppState, mut payload: RecoverRequest) -> Response 
         match load_owner_seed_material_with_revalidation(&state, kbs::FetchRetryBudget::Bridged)
             .await
         {
-            Ok(material) => material.encrypted.is_some(),
+            // Owner material is the encrypted envelope OR a legacy sealed
+            // copy — the same test `create_owner_seed_envelope` uses to
+            // refuse a create. A sealed-only guest keeps the mnemonic-only
+            // recovery path; requiring the claim proof there would strand
+            // it (claim challenges are minted only in `Unclaimed`).
+            Ok(material) => material.encrypted.is_some() || material.sealed.is_some(),
             Err(err) => {
                 return json_response(
                     500,
@@ -3711,6 +3805,22 @@ async fn run_recovery(state: AppState, mut payload: RecoverRequest) -> Response 
                 )
             }
         };
+    // With no owner-seed envelope this recovery would CREATE one, so it must
+    // prove the same bootstrap key `bootstrap/claim` requires; with an
+    // envelope the mnemonic alone stays sufficient, as before.
+    if !had_envelope {
+        if let Err(response) = verify_bootstrap_proof(
+            &state,
+            payload.challenge.as_deref().unwrap_or_default(),
+            payload.bootstrap_pubkey.as_deref().unwrap_or_default(),
+            payload.signature.as_deref().unwrap_or_default(),
+            BootstrapChallengePurpose::Claim,
+        )
+        .await
+        {
+            return response;
+        }
+    }
     // Validate and build the replacement envelope before asking init to unlock.
     // Configuration or KDF failures must not have workload side effects.
     let mut new_password = take_secret_bytes(&mut payload.new_password);
@@ -3787,6 +3897,7 @@ async fn run_recovery(state: AppState, mut payload: RecoverRequest) -> Response 
         &state,
         EscrowValueUpdate::Set(&encrypted),
         EscrowValueUpdate::Keep,
+        false,
     )
     .await
     {
@@ -3897,8 +4008,13 @@ pub async fn disable_auto_unlock(
             };
         }
     };
-    if let Err(err) =
-        update_owner_seed_material(&state, EscrowValueUpdate::Keep, EscrowValueUpdate::Remove).await
+    if let Err(err) = update_owner_seed_material(
+        &state,
+        EscrowValueUpdate::Keep,
+        EscrowValueUpdate::Remove,
+        false,
+    )
+    .await
     {
         return json_response(
             500,
@@ -4147,6 +4263,26 @@ pub async fn teardown(
     State(state): State<AppState>,
     crate::jwt::TeardownAuth(claims): crate::jwt::TeardownAuth,
 ) -> Response {
+    // Teardown calls run one at a time: the serializer is held from before
+    // the latch is taken until the response is built, so two calls can never
+    // interleave their KBS deletes and latch writes.
+    let _serial = state.ownership.teardown_serial().lock().await;
+    // The latch is taken under the ownership lock before any KBS write: it
+    // refuses while a claim, recovery or unlock reservation is in flight and
+    // then fences every later owner-seed write for the life of this process.
+    // A call that finds the latch already set shares it but never clears it:
+    // only the call that took the latch releases it on failure.
+    let start = state.ownership.begin_teardown();
+    if start == crate::ownership::TeardownStart::Refused {
+        return json_response(
+            423,
+            &json!({
+                "error": "locked",
+                "state": "locked",
+                "message": "Pod is locked. POST /unlock with password to proceed.",
+            }),
+        );
+    }
     let now = utc_now();
     let instance_id = &state.config.instance_id;
     let mut deleted = Vec::new();
@@ -4191,6 +4327,12 @@ pub async fn teardown(
             }),
         )
     } else {
+        // Only a call that took the latch releases it: `deleted` may be
+        // non-empty here, so a latched retry answering 500 must keep the
+        // earlier call's latch rather than reopen owner-seed writes.
+        if start == crate::ownership::TeardownStart::NewlyLatched {
+            state.ownership.clear_teardown();
+        }
         json_response(
             500,
             &json!({
@@ -7879,7 +8021,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn first_claim_failing_before_the_write_leaves_the_instance_claimable() {
+    async fn first_claim_write_with_unknown_outcome_latches_locked() {
         let signal_dir = test_signal_dir("bootstrap-claim-failed-attempt");
         mark_password_slots_unlocked(&signal_dir.path);
 
@@ -7926,7 +8068,10 @@ mod tests {
         );
         assert!(state.ownership.is_unclaimed());
 
-        // An envelope write the store answers with an error.
+        // An envelope write the store answers with an error: the PUT may
+        // still have landed, so the reservation must NOT return to
+        // `Unclaimed` — the instance latches `Locked` and only `/unlock`'s
+        // revalidation can prove the seed absent.
         let write_fails = signed_claim_request(&state, &signing_key, "claim-password").await;
         let response = bootstrap_claim(State(state.clone()), Json(write_fails)).await;
         assert_eq!(response.status().as_u16(), 500);
@@ -7934,12 +8079,63 @@ mod tests {
             read_json(response).await.get("error"),
             Some(&json!("claim_failed"))
         );
-        assert!(state.ownership.is_unclaimed());
+        assert!(state.ownership.is_locked());
+        // This mock's scripted error did not apply the write; the point is
+        // the state latch, which holds either way.
         assert_eq!(api_server.kbs_resource(TEST_SEED_ENCRYPTED_KBS_PATH), None);
 
-        let body = claim_owner(&state, &signing_key, "claim-password").await;
-        assert_eq!(body.get("status"), Some(&json!("CLAIM_ACCEPTED")));
-        assert!(state.ownership.is_unlocked());
+        // A second claim is refused while the instance is locked (the
+        // state check precedes challenge validation, so no fresh challenge
+        // is needed here).
+        let response = bootstrap_claim(
+            State(state.clone()),
+            Json(BootstrapClaimRequest {
+                challenge: "unused".to_string(),
+                bootstrap_pubkey: "unused".to_string(),
+                signature: "unused".to_string(),
+                password: Zeroizing::new("claim-password".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), 409);
+        assert_eq!(
+            read_json(response).await.get("error"),
+            Some(&json!("already_claimed"))
+        );
+    }
+
+    #[tokio::test]
+    async fn first_claim_dropped_during_the_write_ends_locked() {
+        let signal_dir = test_signal_dir("bootstrap-claim-dropped-in-write");
+        mark_password_slots_unlocked(&signal_dir.path);
+
+        let signing_key = SigningKey::from_bytes(&[24u8; 32]);
+        let api_server = spawn_test_api_server(
+            owner_escrow_secret_json(None, None),
+            test_identity_claims(&bootstrap_owner_pubkey_hash(&signing_key)),
+            HashMap::new(),
+        )
+        .await;
+        let state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            api_server.base_url(),
+            Some(TEST_SEED_ENCRYPTED_KBS_PATH.to_string()),
+        );
+        initialize_ownership_state(&state).await;
+        let request = signed_claim_request(&state, &signing_key, "claim-password").await;
+
+        let write_gate = api_server.hold_next_workload_put();
+        let claim = tokio::spawn(bootstrap_claim(State(state.clone()), Json(request)));
+        write_gate.wait_entered().await;
+        claim.abort();
+        assert!(claim.await.expect_err("aborted claim").is_cancelled());
+
+        assert_eq!(
+            state.ownership.state_json().get("state"),
+            Some(&json!("locked"))
+        );
+        write_gate.open();
     }
 
     #[tokio::test]
@@ -8170,17 +8366,22 @@ mod tests {
                     Some(TEST_SEED_ENCRYPTED_KBS_PATH.to_string()),
                 );
                 state.ownership.set_error(reason);
-                let mnemonic = state.ownership.owner_seed_mnemonic(&[0x42; 32]).unwrap();
 
+                // A recover request is refused before it can touch the
+                // latched error: without any stored material the missing
+                // bootstrap proof is the refusal; with a sealed copy the
+                // mnemonic alone suffices and verification is unavailable.
                 let response = recover(
                     State(state.clone()),
-                    Json(RecoverRequest {
-                        mnemonic: Zeroizing::new(mnemonic),
-                        new_password: Zeroizing::new("recovered-password".to_string()),
-                    }),
+                    Json(recover_request(
+                        state.ownership.owner_seed_mnemonic(&[0x42; 32]).unwrap(),
+                        "recovered-password",
+                        None,
+                    )),
                 )
                 .await;
-                assert_eq!(response.status().as_u16(), 409);
+                let expected = if sealed { 409 } else { 400 };
+                assert_eq!(response.status().as_u16(), expected, "sealed={sealed}");
                 change_password(State(state.clone()), Json(change_password_request())).await;
 
                 let body = state.ownership.state_json();
@@ -9028,9 +9229,14 @@ mod tests {
         // must fail closed instead of minting a NEW seed that could never
         // match the keyed storage.
         let _ = claim_owner(&state, &signing_key, "claim-password").await;
-        update_owner_seed_material(&state, EscrowValueUpdate::Remove, EscrowValueUpdate::Remove)
-            .await
-            .expect("remove envelope");
+        update_owner_seed_material(
+            &state,
+            EscrowValueUpdate::Remove,
+            EscrowValueUpdate::Remove,
+            false,
+        )
+        .await
+        .expect("remove envelope");
         let response = export_mnemonic_with_password(&state, &signing_key, "claim-password").await;
         assert_eq!(response.status().as_u16(), 409);
         let body = read_json(response).await;
@@ -9085,9 +9291,14 @@ mod tests {
 
         // The encrypted envelope is gone after the claim (seed material
         // lost); the sealed half stays exactly as stored.
-        update_owner_seed_material(&state, EscrowValueUpdate::Remove, EscrowValueUpdate::Keep)
-            .await
-            .expect("remove the encrypted envelope");
+        update_owner_seed_material(
+            &state,
+            EscrowValueUpdate::Remove,
+            EscrowValueUpdate::Keep,
+            false,
+        )
+        .await
+        .expect("remove the encrypted envelope");
 
         let response = export_mnemonic_with_password(&state, &signing_key, "claim-password").await;
         assert_eq!(response.status().as_u16(), 409);
@@ -9301,6 +9512,9 @@ mod tests {
             Json(RecoverRequest {
                 mnemonic: Zeroizing::new(mnemonic),
                 new_password: Zeroizing::new("recovered-password".to_string()),
+                challenge: None,
+                bootstrap_pubkey: None,
+                signature: None,
             }),
         )
         .await;
@@ -9337,9 +9551,10 @@ mod tests {
     async fn recover_recreates_a_missing_envelope_after_init_verification() {
         let signal_dir = test_signal_dir("recover-missing-envelope");
         let owner_seed = [0x31; 32];
+        let signing_key = SigningKey::from_bytes(&[0x51; 32]);
         let api_server = spawn_test_api_server(
             owner_escrow_secret_json(None, None),
-            json!({}),
+            test_identity_claims(&bootstrap_owner_pubkey_hash(&signing_key)),
             HashMap::new(),
         )
         .await;
@@ -9377,13 +9592,13 @@ mod tests {
         }
         state.ownership.set_unclaimed();
         let mnemonic = state.ownership.owner_seed_mnemonic(&owner_seed).unwrap();
+        // No envelope exists, so recovery must carry the same bootstrap-key
+        // proof a first claim requires.
+        let proof = recovery_bootstrap_proof(&state, &signing_key).await;
 
         let response = recover(
             State(state.clone()),
-            Json(RecoverRequest {
-                mnemonic: Zeroizing::new(mnemonic),
-                new_password: Zeroizing::new("recovered-password".to_string()),
-            }),
+            Json(recover_request(mnemonic, "recovered-password", Some(proof))),
         )
         .await;
 
@@ -9396,6 +9611,62 @@ mod tests {
             *decrypt_owner_seed_with_password(&state, encrypted.as_bytes(), "recovered-password"),
             owner_seed
         );
+    }
+
+    #[tokio::test]
+    async fn recover_without_envelope_requires_bootstrap_proof() {
+        let signal_dir = test_signal_dir("recover-missing-envelope-no-proof");
+        let owner_seed = [0x33; 32];
+        let signing_key = SigningKey::from_bytes(&[0x52; 32]);
+        let api_server = spawn_test_api_server(
+            owner_escrow_secret_json(None, None),
+            test_identity_claims(&bootstrap_owner_pubkey_hash(&signing_key)),
+            HashMap::new(),
+        )
+        .await;
+        let state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            api_server.base_url(),
+            Some(TEST_SEED_ENCRYPTED_KBS_PATH.to_string()),
+        );
+        state.ownership.set_unclaimed();
+        let mnemonic = state.ownership.owner_seed_mnemonic(&owner_seed).unwrap();
+
+        // No proof at all: refused before any init or KBS write.
+        let response = recover(
+            State(state.clone()),
+            Json(recover_request(
+                mnemonic.clone(),
+                "recovered-password",
+                None,
+            )),
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), 400);
+        assert_eq!(
+            read_json(response).await.get("error"),
+            Some(&json!("bootstrap_challenge_invalid"))
+        );
+
+        // A proof signed by a key the workload identity does not pin: refused.
+        let other_key = SigningKey::from_bytes(&[0x53; 32]);
+        let proof = recovery_bootstrap_proof(&state, &other_key).await;
+        let response = recover(
+            State(state.clone()),
+            Json(recover_request(mnemonic, "recovered-password", Some(proof))),
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), 401);
+        assert_eq!(
+            read_json(response).await.get("error"),
+            Some(&json!("bootstrap_signature_invalid"))
+        );
+
+        assert!(api_server
+            .kbs_resource(TEST_SEED_ENCRYPTED_KBS_PATH)
+            .is_none());
+        assert_eq!(state.ownership.state_json()["state"], "unclaimed");
     }
 
     /// Runs `recover` as its own task, drops it while the request is held at
@@ -9411,8 +9682,13 @@ mod tests {
                 owner_seed_envelope_json(owner_seed, "initial-password", "instance-test-01"),
             );
         }
-        let api_server =
-            spawn_test_api_server(owner_escrow_secret_json(None, None), json!({}), resources).await;
+        let signing_key = SigningKey::from_bytes(&[0x54; 32]);
+        let api_server = spawn_test_api_server(
+            owner_escrow_secret_json(None, None),
+            test_identity_claims(&bootstrap_owner_pubkey_hash(&signing_key)),
+            resources,
+        )
+        .await;
         let socket_path = signal_dir.path.join("init.sock");
         let ready_path = signal_dir.path.join("init-ready");
         let listener = tokio::net::UnixListener::bind(&socket_path).expect("bind init socket");
@@ -9448,10 +9724,14 @@ mod tests {
         } else {
             state.ownership.set_unclaimed();
         }
-        let request = RecoverRequest {
-            mnemonic: Zeroizing::new(state.ownership.owner_seed_mnemonic(&owner_seed).unwrap()),
-            new_password: Zeroizing::new("recovered-password".to_string()),
+        let mnemonic = state.ownership.owner_seed_mnemonic(&owner_seed).unwrap();
+        // With no stored envelope the request must carry bootstrap proof.
+        let proof = if stored_envelope {
+            None
+        } else {
+            Some(recovery_bootstrap_proof(&state, &signing_key).await)
         };
+        let request = recover_request(mnemonic, "recovered-password", proof);
         let write_gate = stored_envelope.then(|| api_server.hold_next_workload_put());
 
         let request_task = tokio::spawn(recover(State(state.clone()), Json(request)));
@@ -9501,9 +9781,10 @@ mod tests {
     async fn missing_envelope_without_verifier_remains_unclaimed() {
         let signal_dir = test_signal_dir("recover-unclaimed-no-verifier");
         let owner_seed = [0x32; 32];
+        let signing_key = SigningKey::from_bytes(&[0x55; 32]);
         let api_server = spawn_test_api_server(
             owner_escrow_secret_json(None, None),
-            json!({}),
+            test_identity_claims(&bootstrap_owner_pubkey_hash(&signing_key)),
             HashMap::new(),
         )
         .await;
@@ -9516,13 +9797,17 @@ mod tests {
         state.ownership.set_unclaimed();
         let mnemonic = state.ownership.owner_seed_mnemonic(&owner_seed).unwrap();
 
+        // With no envelope the bootstrap proof is required first; each
+        // attempt still needs a fresh single-use challenge.
         for _ in 0..5 {
+            let proof = recovery_bootstrap_proof(&state, &signing_key).await;
             let response = recover(
                 State(state.clone()),
-                Json(RecoverRequest {
-                    mnemonic: Zeroizing::new(mnemonic.clone()),
-                    new_password: Zeroizing::new("recovered-password".to_string()),
-                }),
+                Json(recover_request(
+                    mnemonic.clone(),
+                    "recovered-password",
+                    Some(proof),
+                )),
             )
             .await;
 
@@ -9534,12 +9819,10 @@ mod tests {
             assert_eq!(state.ownership.state_json()["state"], "unclaimed");
         }
 
+        let proof = recovery_bootstrap_proof(&state, &signing_key).await;
         let limited = recover(
             State(state.clone()),
-            Json(RecoverRequest {
-                mnemonic: Zeroizing::new(mnemonic),
-                new_password: Zeroizing::new("recovered-password".to_string()),
-            }),
+            Json(recover_request(mnemonic, "recovered-password", Some(proof))),
         )
         .await;
         assert_eq!(limited.status().as_u16(), 429);
@@ -9632,6 +9915,9 @@ mod tests {
             Json(RecoverRequest {
                 mnemonic: Zeroizing::new(mnemonic),
                 new_password: Zeroizing::new("recovered-password".to_string()),
+                challenge: None,
+                bootstrap_pubkey: None,
+                signature: None,
             }),
         )
         .await;
@@ -9706,6 +9992,9 @@ mod tests {
             Json(RecoverRequest {
                 mnemonic: Zeroizing::new(mnemonic),
                 new_password: Zeroizing::new("recovered-password".to_string()),
+                challenge: None,
+                bootstrap_pubkey: None,
+                signature: None,
             }),
         )
         .await;
@@ -9781,6 +10070,9 @@ mod tests {
             Json(RecoverRequest {
                 mnemonic: Zeroizing::new(mnemonic),
                 new_password: Zeroizing::new("recovered-password".to_string()),
+                challenge: None,
+                bootstrap_pubkey: None,
+                signature: None,
             }),
         )
         .await;
@@ -9838,6 +10130,9 @@ mod tests {
             Json(RecoverRequest {
                 mnemonic: Zeroizing::new(mnemonic),
                 new_password: Zeroizing::new("recovered-password".to_string()),
+                challenge: None,
+                bootstrap_pubkey: None,
+                signature: None,
             }),
         )
         .await;
@@ -9915,6 +10210,9 @@ mod tests {
                         .to_string(),
                 ),
                 new_password: Zeroizing::new("recovered-password".to_string()),
+                challenge: None,
+                bootstrap_pubkey: None,
+                signature: None,
             }),
         )
         .await;
@@ -9973,6 +10271,9 @@ mod tests {
             Json(RecoverRequest {
                 mnemonic: Zeroizing::new(mnemonic),
                 new_password: Zeroizing::new("recovered-password".to_string()),
+                challenge: None,
+                bootstrap_pubkey: None,
+                signature: None,
             }),
         )
         .await;
@@ -10021,6 +10322,9 @@ mod tests {
                 Json(RecoverRequest {
                     mnemonic: Zeroizing::new("not a valid mnemonic".to_string()),
                     new_password: Zeroizing::new("recovered-password".to_string()),
+                    challenge: None,
+                    bootstrap_pubkey: None,
+                    signature: None,
                 }),
             )
             .await;
@@ -10039,6 +10343,9 @@ mod tests {
             Json(RecoverRequest {
                 mnemonic: Zeroizing::new("not a valid mnemonic".to_string()),
                 new_password: Zeroizing::new("recovered-password".to_string()),
+                challenge: None,
+                bootstrap_pubkey: None,
+                signature: None,
             }),
         )
         .await;
@@ -10084,6 +10391,9 @@ mod tests {
             Json(RecoverRequest {
                 mnemonic: Zeroizing::new(mnemonic),
                 new_password: Zeroizing::new("recovered-password".to_string()),
+                challenge: None,
+                bootstrap_pubkey: None,
+                signature: None,
             }),
         )
         .await;
@@ -10290,6 +10600,7 @@ mod tests {
             &state,
             EscrowValueUpdate::Set(new_encrypted.as_bytes()),
             EscrowValueUpdate::Remove,
+            false,
         )
         .await
         .expect_err("second write should fail");
@@ -10332,6 +10643,7 @@ mod tests {
             &state,
             EscrowValueUpdate::Set(encrypted.as_bytes()),
             EscrowValueUpdate::Remove,
+            false,
         )
         .await
         .expect("first write should create encrypted resource");
@@ -10592,6 +10904,9 @@ mod tests {
         /// When set, the next workload-resource PUT waits at the gate before
         /// it is applied.
         workload_put_gate: Arc<Mutex<Option<TestGate>>>,
+        /// When set, the next workload-resource DELETE waits at the gate
+        /// before it is applied.
+        workload_delete_gate: Arc<Mutex<Option<TestGate>>>,
     }
 
     /// Holds a fake-server request until the test opens the gate.
@@ -10640,6 +10955,8 @@ mod tests {
         cdh_call_script: Arc<Mutex<Vec<(u64, u16)>>>,
         aa_token_gate: Arc<Mutex<Option<TestGate>>>,
         workload_put_gate: Arc<Mutex<Option<TestGate>>>,
+        workload_delete_gate: Arc<Mutex<Option<TestGate>>>,
+        workload_resource_status_sequences: Arc<Mutex<HashMap<String, Vec<u16>>>>,
     }
 
     impl TestApiServer {
@@ -10662,6 +10979,15 @@ mod tests {
             gate
         }
 
+        fn hold_next_workload_delete(&self) -> TestGate {
+            let gate = TestGate::new();
+            *self
+                .workload_delete_gate
+                .lock()
+                .expect("workload delete gate lock") = Some(gate.clone());
+            gate
+        }
+
         fn secret_json(&self) -> Value {
             self.owner_secret
                 .lock()
@@ -10675,6 +11001,22 @@ mod tests {
                 .expect("kbs resource lock poisoned")
                 .get(path)
                 .cloned()
+        }
+
+        fn remove_kbs_resource(&self, path: &str) {
+            self.kbs_resources
+                .lock()
+                .expect("kbs resource lock poisoned")
+                .remove(path);
+        }
+
+        /// Queue statuses for a workload-resource operation key
+        /// (`PUT {path}` / `DELETE {path}`); consumed one per request.
+        fn set_workload_statuses(&self, key: &str, statuses: Vec<u16>) {
+            self.workload_resource_status_sequences
+                .lock()
+                .expect("workload status sequence lock poisoned")
+                .insert(key.to_string(), statuses);
         }
 
         fn aa_evidence_runtime_data(&self) -> Vec<String> {
@@ -10916,6 +11258,16 @@ mod tests {
             .lock()
             .expect("kbs resource lock poisoned")
             .contains_key(&path);
+        // A conditional replace of an absent resource is refused upstream
+        // with a precondition failure; answer it instead of the assert so
+        // tests can drive the envelope-vanished-mid-write path.
+        if !is_create && !resource_exists {
+            return (
+                StatusCode::PRECONDITION_FAILED,
+                Json(json!({"error": "precondition_failed"})),
+            )
+                .into_response();
+        }
         assert_ne!(
             is_create, resource_exists,
             "workload PUT precondition should match resource existence"
@@ -10960,6 +11312,14 @@ mod tests {
         assert_header_value(&headers, "if-match", "*");
         assert_header_absent(&headers, "if-none-match");
         assert_workload_receipt_envelope(body, "teardown", &path, None);
+        let gate = state
+            .workload_delete_gate
+            .lock()
+            .expect("workload delete gate lock")
+            .take();
+        if let Some(gate) = gate {
+            gate.pass().await;
+        }
 
         let sequence_key = format!("DELETE {path}");
         if let Some(status) = state
@@ -11079,19 +11439,21 @@ mod tests {
         let cdh_call_script = Arc::new(Mutex::new(Vec::new()));
         let aa_token_gate = Arc::new(Mutex::new(None));
         let workload_put_gate = Arc::new(Mutex::new(None));
+        let workload_delete_gate = Arc::new(Mutex::new(None));
+        let workload_resource_status_sequences =
+            Arc::new(Mutex::new(workload_resource_status_sequences));
         let state = TestApiState {
             aa_token_response: json!({ "token": jwt_for_claims(&aa_claims) }),
             aa_evidence_runtime_data: aa_evidence_runtime_data.clone(),
             owner_secret: owner_secret.clone(),
             kbs_resources: kbs_resources.clone(),
             cdh_status_sequences: cdh_status_sequences.clone(),
-            workload_resource_status_sequences: Arc::new(Mutex::new(
-                workload_resource_status_sequences,
-            )),
+            workload_resource_status_sequences: workload_resource_status_sequences.clone(),
             kbs_direct_status_sequences: kbs_direct_status_sequences.clone(),
             cdh_call_script: cdh_call_script.clone(),
             aa_token_gate: aa_token_gate.clone(),
             workload_put_gate: workload_put_gate.clone(),
+            workload_delete_gate: workload_delete_gate.clone(),
         };
         let router = Router::new()
             .route(
@@ -11127,6 +11489,8 @@ mod tests {
             cdh_call_script,
             aa_token_gate,
             workload_put_gate,
+            workload_delete_gate,
+            workload_resource_status_sequences,
         }
     }
 
@@ -11308,6 +11672,51 @@ mod tests {
             bootstrap_pubkey: BASE64_URL_SAFE_NO_PAD.encode(signing_key.verifying_key().as_bytes()),
             signature: BASE64_URL_SAFE_NO_PAD.encode(signature.to_bytes()),
             password: Zeroizing::new(password.to_string()),
+        }
+    }
+
+    /// A claim-purpose bootstrap proof (challenge, pubkey, signature) for
+    /// `signing_key`, for recover requests on a guest with no envelope.
+    async fn recovery_bootstrap_proof(
+        state: &AppState,
+        signing_key: &SigningKey,
+    ) -> (String, String, String) {
+        let challenge_body =
+            read_json(bootstrap_challenge(State(state.clone()), axum::body::Bytes::new()).await)
+                .await;
+        let challenge_b64 = challenge_body
+            .get("challenge")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| panic!("bootstrap challenge failed: {challenge_body}"));
+        let signature = signing_key.sign(
+            &BASE64_URL_SAFE_NO_PAD
+                .decode(challenge_b64.as_bytes())
+                .expect("decode challenge"),
+        );
+        (
+            challenge_b64.to_string(),
+            BASE64_URL_SAFE_NO_PAD.encode(signing_key.verifying_key().as_bytes()),
+            BASE64_URL_SAFE_NO_PAD.encode(signature.to_bytes()),
+        )
+    }
+
+    fn recover_request(
+        mnemonic: String,
+        new_password: &str,
+        proof: Option<(String, String, String)>,
+    ) -> RecoverRequest {
+        let (challenge, bootstrap_pubkey, signature) = proof.map_or(
+            (None, None, None),
+            |(challenge, bootstrap_pubkey, signature)| {
+                (Some(challenge), Some(bootstrap_pubkey), Some(signature))
+            },
+        );
+        RecoverRequest {
+            mnemonic: Zeroizing::new(mnemonic),
+            new_password: Zeroizing::new(new_password.to_string()),
+            challenge,
+            bootstrap_pubkey,
+            signature,
         }
     }
 
@@ -12040,6 +12449,7 @@ mod tests {
             &restart_state,
             EscrowValueUpdate::Keep,
             EscrowValueUpdate::Set(b"legacy-auto-sealed-bytes"),
+            false,
         )
         .await
         .expect("seed legacy sealed copy");
@@ -12586,6 +12996,9 @@ mod tests {
             deployment_generation: None,
         };
 
+        // Teardown latches only from Unclaimed/Unlocked: start unlocked.
+        state.ownership.set_unlocked();
+
         // A DELETE that finds the resource already absent converges.
         let response = teardown(
             State(state.clone()),
@@ -12609,7 +13022,9 @@ mod tests {
             .to_string()
             .contains("kbs_workload_put_non_200:412:"));
 
-        // A real upstream failure must still fail the teardown.
+        // A real upstream failure must still fail the teardown. This retry
+        // finds the latch already set by the completed call above, so it does
+        // not release it.
         delete_status.store(500, Ordering::SeqCst);
         let response = teardown(
             State(state.clone()),
@@ -12621,18 +13036,571 @@ mod tests {
         assert_eq!(body["error"], "teardown_partial_failure");
         assert_eq!(body["deleted"], json!([]));
 
+        // The latch still stands, so a retry runs again (and fails again here).
+        let response = teardown(
+            State(state.clone()),
+            crate::jwt::TeardownAuth(claims.clone()),
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), 500);
+
         // Regression: an attestation-fetch 404 must not masquerade as erasure.
         // The DELETE never runs here, so reporting success would leave both
         // ciphertexts in KBS while CAP proceeds to destroy.
         delete_status.store(404, Ordering::SeqCst);
         evidence_status.store(404, Ordering::SeqCst);
-        let response = teardown(State(state), crate::jwt::TeardownAuth(claims)).await;
+        let response = teardown(State(state.clone()), crate::jwt::TeardownAuth(claims)).await;
         assert_eq!(response.status().as_u16(), 500);
         let body = read_json(response).await;
         assert_eq!(body["error"], "teardown_partial_failure");
         assert_eq!(body["deleted"], json!([]));
 
+        // The completed teardown's latch was never released by the failed
+        // retries above (none of them took the latch): with no owner material
+        // the instance stays fenced, so a first claim is refused.
+        state.ownership.set_unclaimed();
+        assert!(state.ownership.begin_first_claim().is_none());
+
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn teardown_latch_refuses_owner_seed_writes() {
+        use crate::ownership::OwnershipState;
+
+        let signal_dir = test_signal_dir("teardown-latch");
+        let signing_key = SigningKey::from_bytes(&[0x61; 32]);
+        let api_server = spawn_test_api_server(
+            owner_escrow_secret_json(None, None),
+            test_identity_claims(&bootstrap_owner_pubkey_hash(&signing_key)),
+            HashMap::new(),
+        )
+        .await;
+        let mut state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            api_server.base_url(),
+            Some(TEST_SEED_ENCRYPTED_KBS_PATH.to_string()),
+        );
+        {
+            let config = Arc::get_mut(&mut state.config).expect("unique config arc");
+            config.enclava_init_unlock_socket =
+                signal_dir.path.join("init.sock").display().to_string();
+            config.enclava_init_ready_file =
+                signal_dir.path.join("init-ready").display().to_string();
+        }
+        let claims = crate::jwt::ApiTokenClaims {
+            org_id: "org-test".to_string(),
+            app_id: "app-test".to_string(),
+            instance_id: "instance-test-01".to_string(),
+            scopes: vec!["teardown".to_string()],
+            iat: 0,
+            exp: u64::MAX,
+            deployment_generation: None,
+        };
+        let teardown_call = || {
+            teardown(
+                State(state.clone()),
+                crate::jwt::TeardownAuth(claims.clone()),
+            )
+        };
+
+        // Locked/Unlocking/Error refuse before any KBS delete runs.
+        for set_state in [
+            OwnershipState::Locked,
+            OwnershipState::Unlocking,
+            OwnershipState::Error,
+        ] {
+            match set_state {
+                OwnershipState::Locked => state.ownership.set_locked(),
+                OwnershipState::Unlocking => state.ownership.set_unlocking(),
+                _ => state.ownership.set_error("handoff_failed"),
+            }
+            let response = teardown_call().await;
+            assert_eq!(response.status().as_u16(), 423, "{set_state:?}");
+            assert_eq!(read_json(response).await["error"], "locked");
+        }
+
+        // An in-flight first claim holds the reservation: teardown refuses.
+        state.ownership.set_unclaimed();
+        let reservation = state.ownership.begin_first_claim().expect("reservation");
+        let response = teardown_call().await;
+        assert_eq!(response.status().as_u16(), 423);
+        state.ownership.release_first_claim(reservation);
+
+        // Unclaimed teardown completes and latches.
+        let response = teardown_call().await;
+        assert_eq!(response.status().as_u16(), 200);
+
+        // Afterwards no owner-seed write path may run: claim, recover and
+        // unlock are all refused, and nothing is written to KBS. Park the
+        // state Unclaimed to mint the claim challenge — the latch, not the
+        // state, must refuse the write.
+        state.ownership.set_unclaimed();
+        let response = bootstrap_claim(
+            State(state.clone()),
+            Json(signed_claim_request(&state, &signing_key, "claim-password").await),
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), 409);
+        assert_eq!(
+            read_json(response).await.get("error"),
+            Some(&json!("already_claimed"))
+        );
+
+        // Recover needs the bootstrap proof first (no envelope exists);
+        // with it, the latched machine still refuses the verification.
+        // Init is configured but never ready, so the refusal comes from
+        // the latch itself, not a missing verifier.
+        let proof = recovery_bootstrap_proof(&state, &signing_key).await;
+        let response = recover(
+            State(state.clone()),
+            Json(recover_request(
+                state
+                    .ownership
+                    .owner_seed_mnemonic(&[0x42; 32])
+                    .expect("mnemonic"),
+                "recovered-password",
+                Some(proof),
+            )),
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), 409);
+        assert_eq!(
+            read_json(response).await.get("error"),
+            Some(&json!("recover_verification_unavailable"))
+        );
+
+        let response = unlock(
+            State(state.clone()),
+            Json(UnlockRequest {
+                password: Zeroizing::new("claim-password".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), 409);
+
+        assert!(api_server
+            .kbs_resource(TEST_SEED_ENCRYPTED_KBS_PATH)
+            .is_none());
+        assert!(api_server
+            .kbs_resource("default/instance-test-01-owner/seed-sealed")
+            .is_none());
+    }
+
+    fn teardown_claims() -> crate::jwt::ApiTokenClaims {
+        crate::jwt::ApiTokenClaims {
+            org_id: "org-test".to_string(),
+            app_id: "app-test".to_string(),
+            instance_id: "instance-test-01".to_string(),
+            scopes: vec!["teardown".to_string()],
+            iat: 0,
+            exp: u64::MAX,
+            deployment_generation: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn teardown_success_then_failure_keeps_the_latch() {
+        let signal_dir = test_signal_dir("teardown-latch-persists");
+        let signing_key = SigningKey::from_bytes(&[0x71; 32]);
+        let api_server = spawn_test_api_server(
+            owner_escrow_secret_json(None, None),
+            test_identity_claims(&bootstrap_owner_pubkey_hash(&signing_key)),
+            HashMap::new(),
+        )
+        .await;
+        let state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            api_server.base_url(),
+            Some(TEST_SEED_ENCRYPTED_KBS_PATH.to_string()),
+        );
+        state.ownership.set_unlocked();
+        let claims = teardown_claims();
+
+        // The first teardown completes and takes the latch.
+        let response = teardown(
+            State(state.clone()),
+            crate::jwt::TeardownAuth(claims.clone()),
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), 200);
+
+        // A retry whose DELETE now fails must not clear the latch the first
+        // call set: only the call that took the latch may release it.
+        api_server
+            .set_workload_statuses(&format!("DELETE {TEST_SEED_ENCRYPTED_KBS_PATH}"), vec![500]);
+        let response = teardown(
+            State(state.clone()),
+            crate::jwt::TeardownAuth(claims.clone()),
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), 500);
+        assert_eq!(
+            read_json(response).await.get("error"),
+            Some(&json!("teardown_partial_failure"))
+        );
+
+        // The latch still stands: a first claim is refused.
+        state.ownership.set_unclaimed();
+        let response = bootstrap_claim(
+            State(state.clone()),
+            Json(signed_claim_request(&state, &signing_key, "claim-password").await),
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), 409);
+        assert_eq!(
+            read_json(response).await.get("error"),
+            Some(&json!("already_claimed"))
+        );
+    }
+
+    #[tokio::test]
+    async fn overlapping_teardowns_serialize_and_latch_survives() {
+        let signal_dir = test_signal_dir("teardown-overlap");
+        let signing_key = SigningKey::from_bytes(&[0x72; 32]);
+        let api_server = spawn_test_api_server(
+            owner_escrow_secret_json(None, None),
+            test_identity_claims(&bootstrap_owner_pubkey_hash(&signing_key)),
+            HashMap::new(),
+        )
+        .await;
+        let state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            api_server.base_url(),
+            Some(TEST_SEED_ENCRYPTED_KBS_PATH.to_string()),
+        );
+        state.ownership.set_unclaimed();
+        let claims = teardown_claims();
+
+        // The first call is held at its encrypted-seed DELETE, which is
+        // scripted to fail; the second call queues behind the serializer.
+        let delete_gate = api_server.hold_next_workload_delete();
+        api_server
+            .set_workload_statuses(&format!("DELETE {TEST_SEED_ENCRYPTED_KBS_PATH}"), vec![500]);
+        let first = tokio::spawn(teardown(
+            State(state.clone()),
+            crate::jwt::TeardownAuth(claims.clone()),
+        ));
+        delete_gate.wait_entered().await;
+
+        let second = tokio::spawn(teardown(
+            State(state.clone()),
+            crate::jwt::TeardownAuth(claims.clone()),
+        ));
+        // The second call cannot have finished: it waits for the first.
+        assert!(!second.is_finished());
+
+        delete_gate.open();
+        let first_response = first.await.expect("first teardown task");
+        assert_eq!(first_response.status().as_u16(), 500);
+        let second_response = second.await.expect("second teardown task");
+        assert_eq!(second_response.status().as_u16(), 200);
+
+        // The second call took a fresh latch after the first's failure
+        // cleared it, and its success leaves the latch set: a claim is
+        // refused.
+        let response = bootstrap_claim(
+            State(state.clone()),
+            Json(signed_claim_request(&state, &signing_key, "claim-password").await),
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), 409);
+        assert_eq!(
+            read_json(response).await.get("error"),
+            Some(&json!("already_claimed"))
+        );
+    }
+
+    #[tokio::test]
+    async fn second_teardown_after_success_answers_success_again() {
+        let signal_dir = test_signal_dir("teardown-retry-200");
+        let api_server = spawn_test_api_server(
+            owner_escrow_secret_json(None, None),
+            json!({}),
+            HashMap::new(),
+        )
+        .await;
+        let state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            api_server.base_url(),
+            Some(TEST_SEED_ENCRYPTED_KBS_PATH.to_string()),
+        );
+        state.ownership.set_unclaimed();
+        let claims = teardown_claims();
+
+        for _ in 0..2 {
+            let response = teardown(
+                State(state.clone()),
+                crate::jwt::TeardownAuth(claims.clone()),
+            )
+            .await;
+            assert_eq!(response.status().as_u16(), 200);
+            assert_eq!(
+                read_json(response).await.get("status"),
+                Some(&json!("teardown_complete"))
+            );
+        }
+        // A latched retry never clears the latch.
+        assert_eq!(
+            state.ownership.begin_teardown(),
+            crate::ownership::TeardownStart::AlreadyLatched
+        );
+    }
+
+    #[tokio::test]
+    async fn unlock_while_latched_is_refused_with_locked() {
+        let signal_dir = test_signal_dir("unlock-torn-down");
+        let api_server = spawn_test_api_server(
+            owner_escrow_secret_json(None, None),
+            json!({}),
+            HashMap::new(),
+        )
+        .await;
+        let state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            api_server.base_url(),
+            Some(TEST_SEED_ENCRYPTED_KBS_PATH.to_string()),
+        );
+        // Latch from Unlocked, then park the state Locked so the unlock
+        // request reaches begin_unlock_attempt's torn-down arm rather than
+        // the unclaimed refusal.
+        state.ownership.set_unlocked();
+        assert_eq!(
+            state.ownership.begin_teardown(),
+            crate::ownership::TeardownStart::NewlyLatched
+        );
+        state.ownership.set_locked();
+
+        let response = unlock(
+            State(state.clone()),
+            Json(UnlockRequest {
+                password: Zeroizing::new("claim-password".to_string()),
+            }),
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), 423);
+        assert_eq!(
+            read_json(response).await.get("error"),
+            Some(&json!("locked"))
+        );
+    }
+
+    #[tokio::test]
+    async fn recover_without_envelope_refuses_replayed_and_export_challenges() {
+        let signal_dir = test_signal_dir("recover-proof-misuse");
+        let owner_seed = [0x36; 32];
+        let signing_key = SigningKey::from_bytes(&[0x56; 32]);
+        let api_server = spawn_test_api_server(
+            owner_escrow_secret_json(None, None),
+            test_identity_claims(&bootstrap_owner_pubkey_hash(&signing_key)),
+            HashMap::new(),
+        )
+        .await;
+        let state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            api_server.base_url(),
+            Some(TEST_SEED_ENCRYPTED_KBS_PATH.to_string()),
+        );
+        state.ownership.set_unclaimed();
+        let mnemonic = state.ownership.owner_seed_mnemonic(&owner_seed).unwrap();
+
+        // A claim-purpose challenge is single-use: the first recover consumes
+        // it, the replay is refused.
+        let proof = recovery_bootstrap_proof(&state, &signing_key).await;
+        let response = recover(
+            State(state.clone()),
+            Json(recover_request(
+                mnemonic.clone(),
+                "recovered-password",
+                Some(proof.clone()),
+            )),
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), 409);
+        let response = recover(
+            State(state.clone()),
+            Json(recover_request(
+                mnemonic.clone(),
+                "recovered-password",
+                Some(proof),
+            )),
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), 400);
+        assert_eq!(
+            read_json(response).await.get("error"),
+            Some(&json!("bootstrap_challenge_invalid"))
+        );
+
+        // An export-purpose challenge is the wrong purpose for recover: it is
+        // never consumed as a claim proof.
+        state.ownership.set_unlocked();
+        let export_b64 = export_challenge(&state).await;
+        let export_signature = signing_key.sign(
+            &BASE64_URL_SAFE_NO_PAD
+                .decode(export_b64.as_bytes())
+                .expect("decode export challenge"),
+        );
+        state.ownership.set_unclaimed();
+        let response = recover(
+            State(state.clone()),
+            Json(recover_request(
+                mnemonic,
+                "recovered-password",
+                Some((
+                    export_b64,
+                    BASE64_URL_SAFE_NO_PAD.encode(signing_key.verifying_key().as_bytes()),
+                    BASE64_URL_SAFE_NO_PAD.encode(export_signature.to_bytes()),
+                )),
+            )),
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), 400);
+        assert_eq!(
+            read_json(response).await.get("error"),
+            Some(&json!("bootstrap_challenge_invalid"))
+        );
+        assert!(api_server
+            .kbs_resource(TEST_SEED_ENCRYPTED_KBS_PATH)
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn sealed_only_recover_without_proof_keeps_mnemonic_path() {
+        let signal_dir = test_signal_dir("recover-sealed-only");
+        let owner_seed = [0x38; 32];
+        let api_server = spawn_test_api_server(
+            owner_escrow_secret_json(None, None),
+            json!({}),
+            HashMap::from([(
+                "default/instance-test-01-owner/seed-sealed".to_string(),
+                "legacy-sealed".to_string(),
+            )]),
+        )
+        .await;
+        let state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            api_server.base_url(),
+            Some(TEST_SEED_ENCRYPTED_KBS_PATH.to_string()),
+        );
+        // Sealed-only material holds the instance Locked, never Unclaimed.
+        initialize_ownership_state(&state).await;
+        assert!(state.ownership.is_locked());
+        let mnemonic = state.ownership.owner_seed_mnemonic(&owner_seed).unwrap();
+
+        // No bootstrap proof: a legacy sealed copy is owner material, so the
+        // mnemonic alone stays sufficient and the request reaches verification
+        // instead of being refused for a missing claim challenge.
+        let response = recover(
+            State(state.clone()),
+            Json(recover_request(mnemonic, "recovered-password", None)),
+        )
+        .await;
+        assert_eq!(response.status().as_u16(), 409);
+        assert_eq!(
+            read_json(response).await.get("error"),
+            Some(&json!("recover_verification_unavailable"))
+        );
+        assert!(state.ownership.is_locked());
+    }
+
+    #[tokio::test]
+    async fn first_claim_pre_write_failure_returns_to_unclaimed() {
+        let signal_dir = test_signal_dir("bootstrap-claim-pre-write-failure");
+        mark_password_slots_unlocked(&signal_dir.path);
+
+        let signing_key = SigningKey::from_bytes(&[0x73; 32]);
+        // Disable the failure cache so each read hits the mock, and script the
+        // encrypted-resource reads: absent for the refreshes, then a failure
+        // for the pre-read inside the create — before any PUT is issued.
+        let mut cdh_status_sequences = HashMap::new();
+        cdh_status_sequences.insert(
+            TEST_SEED_ENCRYPTED_KBS_PATH.to_string(),
+            vec![404, 404, 503],
+        );
+        let api_server = spawn_test_api_server_with_sequences(
+            owner_escrow_secret_json(None, None),
+            test_identity_claims(&bootstrap_owner_pubkey_hash(&signing_key)),
+            HashMap::new(),
+            cdh_status_sequences,
+        )
+        .await;
+        let mut state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            api_server.base_url(),
+            Some(TEST_SEED_ENCRYPTED_KBS_PATH.to_string()),
+        );
+        {
+            let config = Arc::get_mut(&mut state.config).expect("unique config arc");
+            config.kbs_resource_failure_cache_seconds = 0.0;
+        }
+        state.ownership.set_unclaimed();
+
+        let request = signed_claim_request(&state, &signing_key, "claim-password").await;
+        let response = bootstrap_claim(State(state.clone()), Json(request)).await;
+        assert_eq!(response.status().as_u16(), 500);
+        assert_eq!(
+            read_json(response).await.get("error"),
+            Some(&json!("claim_failed"))
+        );
+        // Nothing was written and the reservation went back to Unclaimed, so
+        // the instance is claimable again.
+        assert!(state.ownership.is_unclaimed());
+        let generation = state.ownership.begin_first_claim().expect("claimable");
+        state.ownership.release_first_claim(generation);
+        assert_eq!(api_server.kbs_resource(TEST_SEED_ENCRYPTED_KBS_PATH), None);
+    }
+
+    #[tokio::test]
+    async fn change_password_vanished_envelope_answers_unclaimed() {
+        let signal_dir = test_signal_dir("change-password-vanished");
+        let owner_seed = [0x39; 32];
+        let api_server = spawn_test_api_server(
+            owner_escrow_secret_json(None, None),
+            json!({}),
+            HashMap::from([(
+                TEST_SEED_ENCRYPTED_KBS_PATH.to_string(),
+                owner_seed_envelope_json(owner_seed, "old-password", "instance-test-01"),
+            )]),
+        )
+        .await;
+        let state = build_state_with_mode(
+            &signal_dir.path,
+            "password",
+            api_server.base_url(),
+            Some(TEST_SEED_ENCRYPTED_KBS_PATH.to_string()),
+        );
+        state.ownership.set_unlocked();
+
+        // Hold the replace PUT; while it is held the envelope vanishes, so the
+        // conditional replace is refused and nothing is recreated.
+        let put_gate = api_server.hold_next_workload_put();
+        let task = tokio::spawn(change_password(
+            State(state.clone()),
+            Json(ChangePasswordRequest {
+                old_password: Zeroizing::new("old-password".to_string()),
+                new_password: Zeroizing::new("new-password".to_string()),
+            }),
+        ));
+        put_gate.wait_entered().await;
+        api_server.remove_kbs_resource(TEST_SEED_ENCRYPTED_KBS_PATH);
+        put_gate.open();
+
+        let response = task.await.expect("change password task");
+        assert_eq!(response.status().as_u16(), 409);
+        assert_eq!(
+            read_json(response).await,
+            json!({"error": "unclaimed", "state": "unclaimed"})
+        );
+        assert_eq!(api_server.kbs_resource(TEST_SEED_ENCRYPTED_KBS_PATH), None);
     }
 
     // --- cap#428: the allowlisted failed_step sibling ---
