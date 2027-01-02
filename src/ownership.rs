@@ -181,6 +181,8 @@ pub enum OwnershipError {
     RateLimited,
     #[error("not_locked")]
     NotLocked,
+    #[error("torn_down")]
+    TornDown,
     #[error("password_required")]
     PasswordRequired,
     #[error("wrong_password")]
@@ -306,6 +308,9 @@ const ALLOWED_PATHS: &[&str] = &[
     "/.well-known/confidential/status",
 ];
 
+fn is_teardown_path(path: &str) -> bool {
+    path == "/teardown" || path == "/.well-known/confidential/teardown"
+}
 fn is_tls_seed_cdh_path(path: &str) -> bool {
     path.starts_with("/cdh/resource/default/")
         && path.ends_with("-tls/workload-secret-seed")
@@ -327,6 +332,10 @@ struct OwnershipMachine {
     /// its own (possibly preserved) reservation from a concurrent
     /// request's unlock reservation.
     unlock_generation: u64,
+    /// Set once teardown has run to completion (or is running): no claim,
+    /// recovery or unlock may write owner-seed material afterwards. A flag,
+    /// not a state — the state keeps reporting what the KBS reads say.
+    torn_down: bool,
 }
 
 pub struct OwnershipGuard {
@@ -384,6 +393,7 @@ impl OwnershipGuard {
                 error_reprobeable: false,
                 attempts: VecDeque::new(),
                 unlock_generation: 0,
+                torn_down: false,
             }),
         }
     }
@@ -399,6 +409,9 @@ impl OwnershipGuard {
 
         if machine.attempts.len() >= UNLOCK_MAX_ATTEMPTS {
             return Err(OwnershipError::RateLimited);
+        }
+        if machine.torn_down {
+            return Err(OwnershipError::TornDown);
         }
         if !matches!(machine.state, OwnershipState::Locked) {
             return Err(OwnershipError::NotLocked);
@@ -418,7 +431,7 @@ impl OwnershipGuard {
     /// reservation for `release_first_claim`.
     pub fn begin_first_claim(&self) -> Option<u64> {
         let mut machine = self.machine.lock().expect("ownership lock poisoned");
-        if !matches!(machine.state, OwnershipState::Unclaimed) {
+        if machine.torn_down || !matches!(machine.state, OwnershipState::Unclaimed) {
             return None;
         }
         machine.unlock_generation += 1;
@@ -580,6 +593,9 @@ impl OwnershipGuard {
         if machine.attempts.len() >= UNLOCK_MAX_ATTEMPTS {
             return Err(OwnershipError::RateLimited);
         }
+        if machine.torn_down {
+            return Err(OwnershipError::TornDown);
+        }
         if !matches!(machine.state, OwnershipState::Error) || !machine.error_reprobeable {
             return Err(OwnershipError::NotLocked);
         }
@@ -591,6 +607,9 @@ impl OwnershipGuard {
 
     pub fn begin_recovery_verification(&self) -> Result<(), OwnershipError> {
         let mut machine = self.machine.lock().expect("ownership lock poisoned");
+        if machine.torn_down {
+            return Err(OwnershipError::TornDown);
+        }
         if !matches!(
             machine.state,
             OwnershipState::Locked | OwnershipState::Unclaimed
@@ -662,6 +681,34 @@ impl OwnershipGuard {
             machine.state = OwnershipState::Error;
             machine.error = Some(error.to_string());
             machine.error_reprobeable = error.is_reprobeable();
+        }
+    }
+
+    /// Latch teardown under the machine lock. True when teardown may run:
+    /// already latched (a CAP retry), or the state is `Unclaimed`/`Unlocked`
+    /// — both mean no in-flight claim, recovery or unlock owns a write.
+    /// `Locked`/`Unlocking`/`Error` stay false so a live owner flow is never
+    /// fenced out.
+    pub fn begin_teardown(&self) -> bool {
+        let mut machine = self.machine.lock().expect("ownership lock poisoned");
+        if machine.torn_down {
+            return true;
+        }
+        if !matches!(
+            machine.state,
+            OwnershipState::Unclaimed | OwnershipState::Unlocked
+        ) {
+            return false;
+        }
+        machine.torn_down = true;
+        true
+    }
+
+    /// Release the teardown latch after a failed teardown so a transient KBS
+    /// error does not wedge a still-running app.
+    pub fn clear_teardown(&self) {
+        if let Ok(mut machine) = self.machine.lock() {
+            machine.torn_down = false;
         }
     }
 
@@ -1167,6 +1214,12 @@ impl OwnershipGuard {
         if matches!(state, OwnershipState::Unlocked) {
             return false;
         }
+        // An unclaimed guest holds no owner-seed material, so teardown's
+        // idempotent KBS deletes may run; the handler's own latch still
+        // refuses while a claim, recovery or unlock is in flight.
+        if matches!(state, OwnershipState::Unclaimed) && is_teardown_path(path) {
+            return false;
+        }
         !ALLOWED_PATHS.contains(&path) && !path.starts_with(PROOF_MATERIAL_PATH_PREFIX)
     }
 
@@ -1447,6 +1500,67 @@ mod tests {
             Err(OwnershipError::RateLimited),
             "restoring unclaimed state must retain recovery attempts"
         );
+    }
+
+    #[test]
+    fn teardown_latch_refuses_owner_seed_writes_until_cleared() {
+        let guard = OwnershipGuard::new("password".to_string());
+
+        // Teardown latches only from Unclaimed/Unlocked: a live owner flow
+        // is never fenced out.
+        guard.set_locked();
+        assert!(!guard.begin_teardown());
+        guard.set_unlocking();
+        assert!(!guard.begin_teardown());
+        guard.set_error("handoff_failed");
+        assert!(!guard.begin_teardown());
+
+        guard.set_unclaimed();
+        assert!(guard.begin_teardown());
+        // Idempotent: a CAP retry re-enters the same latch.
+        assert!(guard.begin_teardown());
+        assert_eq!(guard.begin_first_claim(), None);
+        assert_eq!(
+            guard.begin_recovery_verification(),
+            Err(OwnershipError::TornDown)
+        );
+        assert_eq!(guard.begin_unlock_attempt(), Err(OwnershipError::TornDown));
+
+        // A completed teardown keeps the latch even if the observed state
+        // later drifts to Locked.
+        guard.set_locked();
+        assert_eq!(guard.begin_unlock_attempt(), Err(OwnershipError::TornDown));
+        assert_eq!(guard.begin_first_claim(), None);
+
+        // Only an explicit clear (a failed teardown) reopens the writes.
+        guard.clear_teardown();
+        guard.set_unclaimed();
+        assert!(guard.begin_first_claim().is_some());
+    }
+
+    #[test]
+    fn teardown_gate_passes_only_for_unclaimed_teardown_paths() {
+        let guard = OwnershipGuard::new("password".to_string());
+
+        for path in ["/teardown", "/.well-known/confidential/teardown"] {
+            guard.set_unclaimed();
+            assert!(!guard.should_gate(path), "{path} must reach the handler");
+            assert!(guard.should_gate("/cdh/resource/default/x"));
+
+            guard.set_locked();
+            assert!(guard.should_gate(path), "{path} stays gated while locked");
+            guard.set_unlocking();
+            assert!(
+                guard.should_gate(path),
+                "{path} stays gated while unlocking"
+            );
+            guard.set_error("handoff_failed");
+            assert!(guard.should_gate(path), "{path} stays gated on error");
+
+            // Unlocked passes the gate for every path.
+            guard.set_unlocked();
+            assert!(!guard.should_gate(path));
+        }
     }
 
     #[test]
